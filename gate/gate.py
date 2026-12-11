@@ -560,8 +560,8 @@ class MinioStateStore:
 # --------------------------------------------------------------------------------------------
 # Share directory: address grammar, Graph URLs, client secret file. The Graph client and the
 # resolver follow in this section. Stdlib only. The grammar is ASCII-only by construction: no
-# IGNORECASE, no .lower(), no \w, \d or isalnum() on an address or a UPN, and only ASCII space
-# and tab are stripped (a Unicode strip() would remove NBSP).
+# case-insensitive regex flags, .lower(), \w, \d or isalnum() on an address or a UPN, and only
+# ASCII space and tab are stripped (a Unicode strip() would remove NBSP).
 # --------------------------------------------------------------------------------------------
 _ASCII_UPPER_TO_LOWER = {code: code + 32 for code in range(ord("A"), ord("Z") + 1)}
 _ADDRESS_RE = re.compile(r"[a-z0-9][a-z0-9._+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII)
