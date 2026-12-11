@@ -853,6 +853,114 @@ class GraphClient:
                 raise _GraphUnavailable() from None
 
 
+class Resolution:
+    """One answer of the directory. `wire()` is everything a caller may send out; `why` names the rule
+    that decided the answer, for the log only (two refusals with one wire answer differ in `why`)."""
+
+    __slots__ = ("code", "upn", "name", "retry_after", "why")
+
+    def __init__(self, code, upn="", name="", retry_after=0, why=""):
+        self.code, self.upn, self.name, self.retry_after, self.why = code, upn, name, retry_after, why
+
+    def wire(self):
+        return (self.code, self.upn, self.name, self.retry_after)
+
+
+class DirectoryResolver:
+    """Turns one typed address into one company member, or refuses. A typed address goes through the
+    grammar, then the positive cache (free), then the actor's budget of distinct cache-missing addresses,
+    then Graph, then the company rules: no guest, a UPN the grammar accepts, and a domain of
+    GATE_SHARE_DOMAINS by equality. Every 'not a company member' outcome is user_not_found."""
+
+    def __init__(self, graph, cfg, clock=time.monotonic):
+        self._graph = graph
+        self._domains = frozenset(cfg.domains)
+        self._clock = clock
+        self._budget = _WindowCounter(cfg.lookup_budget, SHARE_BUDGET_WINDOW, clock, SHARE_BUDGET_KEYS)
+        self._cache = OrderedDict()        # folded address -> (time it leaves, UPN, name)
+        self._cache_lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(GRAPH_INFLIGHT)
+
+    def lookup(self, actor, text):
+        """The answer for a typed address (the lookup endpoint)."""
+        addr = address_fold(text)
+        if addr is None:
+            return Resolution("address_invalid", why="grammar")
+        return self._resolve(actor, addr)
+
+    def resolve_for_write(self, actor, value):
+        """The answer for a value a write adds: it must resolve to itself, ASCII-folded, so that the
+        address the owner saw is the address stored."""
+        addr = address_fold(value)
+        if addr is None:
+            return Resolution("address_invalid", why="grammar")
+        answer = self._resolve(actor, addr)
+        if answer.code == "ok" and answer.upn != addr:
+            return Resolution("user_not_found", why="re_resolution")
+        return answer
+
+    def _resolve(self, actor, addr):
+        cached = self._cache_get(addr)
+        if cached is not None:
+            return Resolution("ok", upn=cached[0], name=cached[1])
+        if not self._slots.acquire(blocking=False):
+            return Resolution("directory_unavailable", why="busy")
+        try:
+            allowed, retry_after = self._budget.charge(actor, addr)
+            if not allowed:
+                return Resolution("rate_limited", retry_after=retry_after, why="lookup_budget")
+            users = self._graph.lookup(addr)
+        except _GraphLimited as e:
+            return Resolution("rate_limited", retry_after=e.retry_after, why="graph_ceiling")
+        except _GraphUnavailable:
+            return Resolution("directory_unavailable", why="graph")
+        finally:
+            self._slots.release()
+        return self._decide(addr, users)
+
+    def _decide(self, addr, users):
+        if not users:
+            return Resolution("user_not_found", why="no_match")
+        if len(users) > 1:
+            return Resolution("ambiguous_user", why="ambiguous")
+        raw = users[0]["upn"]
+        if "#ext#" in raw.translate(_ASCII_UPPER_TO_LOWER):
+            return Resolution("user_not_found", why="guest")
+        upn = address_fold(raw) if raw == raw.strip(" \t") else None
+        if upn is None:
+            return Resolution("user_not_found", why="upn_grammar")
+        if upn.rsplit("@", 1)[1] not in self._domains:
+            return Resolution("user_not_found", why="domain")
+        name = clean_display_name(users[0]["name"])
+        self._cache_put(addr, upn, name)
+        return Resolution("ok", upn=upn, name=name)
+
+    def _cache_get(self, addr):
+        now = self._clock()
+        with self._cache_lock:
+            entry = self._cache.get(addr)
+            if entry is None:
+                return None
+            if entry[0] <= now:
+                del self._cache[addr]
+                return None
+            return entry[1], entry[2]
+
+    def _cache_put(self, addr, upn, name):
+        leaves = self._clock() + DIRECTORY_CACHE_TTL
+        with self._cache_lock:
+            self._cache.pop(addr, None)
+            while len(self._cache) >= DIRECTORY_CACHE_MAX:
+                self._cache.popitem(last=False)
+            self._cache[addr] = (leaves, upn, name)
+
+
+# The directory of this process, built only when the share feature is on. Nothing calls it yet: the
+# share endpoints are built on it in a later change, and until then it is reachable from tests only.
+SHARE_GRAPH = GraphClient(SHARE) if SHARE is not None else None
+SHARE_DIRECTORY = DirectoryResolver(SHARE_GRAPH, SHARE) if SHARE is not None else None
+
+
 # --------------------------------------------------------------------------------------------
 # Tokens: signed (HMAC-SHA256, base64url payload . base64url signature). Used for approve/deny
 # links (with exp) and CSRF tokens (with u/a/t binding). Never a secret itself: the key is.

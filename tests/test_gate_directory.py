@@ -259,6 +259,7 @@ class _Directory(_SecretDir):
     """Two loopback stubs, the gate loaded against them, a fake clock and one GraphClient."""
 
     USERS = ()
+    EXTRA_ENV = {}
 
     def setUp(self):
         super().setUp()
@@ -266,9 +267,11 @@ class _Directory(_SecretDir):
         self.api = share.FakeGraph("api", self.USERS)
         self.addCleanup(self.login.close)
         self.addCleanup(self.api.close)
-        self.gate = share.load_gate_with_env(**share.share_env(self.login, self.api, self.secret))
+        self.gate = share.load_gate_with_env(**share.share_env(self.login, self.api, self.secret,
+                                                               **self.EXTRA_ENV))
         self.clock = share.FakeClock()
         self.client = self.gate.GraphClient(self.gate.SHARE, clock=self.clock)
+        self.resolver = self.gate.DirectoryResolver(self.client, self.gate.SHARE, clock=self.clock)
 
     def new_client(self):
         return self.gate.GraphClient(self.gate.SHARE, clock=self.clock)
@@ -566,6 +569,183 @@ class GraphLockDiscipline(_Directory):
             fn(*args)
         except Exception:
             pass
+
+
+GUEST = {"userPrincipalName": "guest_example.net#EXT#@example.com", "mail": "guest@example.org",
+         "displayName": "Guest Example"}
+OUTSIDE = {"userPrincipalName": "x@example.net", "mail": "x@example.net", "displayName": "Outside"}
+BAD_UPN = {"userPrincipalName": "bad..x@example.com", "mail": "bad@example.com", "displayName": "Bad"}
+SUBDOMAIN = {"userPrincipalName": "sub@mail.example.com", "mail": "sub@example.com", "displayName": "Sub"}
+RENAMED = {"userPrincipalName": "x@example.org", "mail": "x@example.com", "displayName": "X Example"}
+
+
+class WindowCounter(unittest.TestCase):
+    """The one counter class of the directory: window, distinct-ident rule, retry hint, bounded keys."""
+
+    def test_charges_within_the_window_and_recovers_after_it(self):
+        gate = share.load_gate_with_env()
+        clock = share.FakeClock()
+        counter = gate._WindowCounter(2, 600, clock, 4)
+        self.assertEqual(counter.charge("a"), (True, 0))
+        clock.advance(100)
+        self.assertEqual(counter.charge("a"), (True, 0))
+        allowed, retry = counter.charge("a")
+        self.assertFalse(allowed)
+        self.assertEqual(retry, 500)
+        self.assertEqual(counter.count("a"), 2)
+        clock.advance(501)
+        self.assertEqual(counter.charge("a"), (True, 0))
+        self.assertEqual(counter.count("a"), 2)
+
+    def test_a_distinct_ident_is_charged_once_and_is_free_again(self):
+        gate = share.load_gate_with_env()
+        clock = share.FakeClock()
+        counter = gate._WindowCounter(1, 600, clock, 4)
+        self.assertEqual(counter.charge("a", "x@example.com"), (True, 0))
+        self.assertEqual(counter.charge("a", "x@example.com"), (True, 0))
+        self.assertFalse(counter.charge("a", "y@example.com")[0])
+
+
+class ResolverRefusal(_Directory):
+    """Every 'not a company member' outcome is one wire answer, and an address outside the grammar never
+    reaches Graph."""
+
+    USERS = (ALICE, GUEST, OUTSIDE, BAD_UPN, SUBDOMAIN, RENAMED)
+
+    def test_every_no_company_member_outcome_has_one_wire_answer(self):
+        typed = ["nobody@example.com", "guest@example.org", "x@example.net", "bad@example.com",
+                 "sub@example.com"]
+        answers = {t: self.resolver.lookup("owner@example.com", t) for t in typed}
+        wires = {answer.wire() for answer in answers.values()}
+        self.assertEqual(wires, {("user_not_found", "", "", 0)})
+        self.assertEqual({answers[t].why for t in typed},
+                         {"no_match", "guest", "domain", "upn_grammar", "domain"})
+
+    def test_an_address_outside_the_grammar_makes_no_graph_call(self):
+        for raw in ("Klevin@example.com", "a..b@example.com", "a b@example.com", "x@example.com?$top=2"):
+            with self.subTest(raw):
+                answer = self.resolver.lookup("owner@example.com", raw)
+                self.assertEqual((answer.code, answer.why), ("address_invalid", "grammar"))
+        self.assertEqual(self.api.calls(), [])
+        self.assertEqual(self.login.calls(), [])
+
+    def test_a_company_member_resolves_to_its_lowercase_upn_and_clean_name(self):
+        answer = self.resolver.lookup("owner@example.com", "Alice@Example.COM")
+        self.assertEqual(answer.wire(), ("ok", "alice@example.com", "Alice Example", 0))
+
+
+class ResolverBudget(_Directory):
+    """The budget counts distinct cache-missing addresses per actor, is charged before the call, and a cache
+    hit is free; positive answers live ten minutes and at most a thousand, negatives never."""
+
+    USERS = tuple({"userPrincipalName": f"user{i:03d}@example.com", "mail": f"user{i:03d}@example.com",
+                   "displayName": f"User {i:03d}"} for i in range(101))
+
+    def test_the_hundred_and_first_distinct_address_is_refused_before_any_graph_call(self):
+        for i in range(100):
+            self.assertEqual(self.resolver.lookup("owner@example.com", f"user{i:03d}@example.com").code, "ok")
+        answer = self.resolver.lookup("owner@example.com", "user100@example.com")
+        self.assertEqual((answer.code, answer.why), ("rate_limited", "lookup_budget"))
+        self.assertGreater(answer.retry_after, 0)
+        self.assertEqual(len(self.api.calls("GET")), 100)
+
+    def test_a_cache_hit_is_free_even_when_the_budget_is_spent(self):
+        for i in range(100):
+            self.resolver.lookup("owner@example.com", f"user{i:03d}@example.com")
+        self.assertEqual(self.resolver.lookup("owner@example.com", "user000@example.com").code, "ok")
+
+    def test_the_same_negative_address_is_charged_once_and_asked_again(self):
+        self.resolver.lookup("owner@example.com", "nobody@example.com")
+        self.resolver.lookup("owner@example.com", "nobody@example.com")
+        self.assertEqual(self.resolver._budget.count("owner@example.com"), 1)
+        self.assertEqual(len(self.api.calls("GET")), 4)
+
+    def test_a_positive_entry_lives_ten_minutes_and_costs_no_budget_again(self):
+        self.resolver.lookup("owner@example.com", "user001@example.com")
+        self.clock.advance(599)
+        self.resolver.lookup("owner@example.com", "user001@example.com")
+        self.assertEqual(len(self.api.calls("GET")), 1)
+        self.clock.advance(2)
+        self.assertEqual(self.resolver.lookup("owner@example.com", "user001@example.com").code, "ok")
+        self.assertEqual(len(self.api.calls("GET")), 2)
+        self.assertEqual(self.resolver._budget.count("owner@example.com"), 1)
+
+
+
+class ResolverReresolve(_Directory):
+    """A value a write adds must resolve to itself: the owner saw the resolved UPN, and that is what is stored."""
+
+    USERS = (RENAMED,)
+
+    def test_a_typed_address_that_resolves_elsewhere_is_refused_and_the_resolved_one_is_accepted(self):
+        refused = self.resolver.resolve_for_write("owner@example.com", "x@example.com")
+        self.assertEqual((refused.code, refused.why), ("user_not_found", "re_resolution"))
+        accepted = self.resolver.resolve_for_write("owner@example.com", "x@example.org")
+        self.assertEqual(accepted.wire(), ("ok", "x@example.org", "X Example", 0))
+
+    def test_the_comparison_is_ascii_folded(self):
+        answer = self.resolver.resolve_for_write("owner@example.com", "X@Example.ORG")
+        self.assertEqual(answer.code, "ok")
+        self.assertEqual(answer.upn, "x@example.org")
+
+
+class GraphCeiling(_Directory):
+    """The global ceiling on Graph-host requests, all actors together: the request past the ceiling is not
+    made, cache hits still answer, and lookups work again after the window. The ceiling is set to 6 here
+    (the default 300 is pinned by ShareConfig): the same counter at the same edge, without 300 connections."""
+
+    EXTRA_ENV = {"GATE_SHARE_GRAPH_CEILING": "6"}
+    USERS = tuple({"userPrincipalName": f"u{i}@example.com", "mail": f"u{i}@example.com",
+                   "displayName": f"U {i}"} for i in range(8))
+    ACTORS = [f"actor{i}@example.com" for i in range(5)]
+
+    def test_the_request_past_the_ceiling_is_not_made(self):
+        for i in range(6):
+            self.assertEqual(self.resolver.lookup(self.ACTORS[i % 5], f"u{i}@example.com").code, "ok")
+        self.assertEqual(len(self.api.calls("GET")), 6)
+        refused = self.resolver.lookup(self.ACTORS[0], "u6@example.com")
+        self.assertEqual((refused.code, refused.why), ("rate_limited", "graph_ceiling"))
+        self.assertGreater(refused.retry_after, 0)
+        self.assertEqual(len(self.api.calls("GET")), 6)
+        self.assertEqual(self.resolver.lookup(self.ACTORS[1], "u0@example.com").code, "ok")
+        self.assertEqual(len(self.api.calls("GET")), 6)
+        self.clock.advance(601)
+        self.assertEqual(self.resolver.lookup(self.ACTORS[2], "u6@example.com").code, "ok")
+        self.assertEqual(len(self.api.calls("GET")), 7)
+
+    def test_a_mail_fallback_counts_two_requests(self):
+        for i in range(5):
+            self.resolver.lookup(self.ACTORS[i % 5], f"u{i}@example.com")
+        self.api.users.append({"userPrincipalName": "real@example.com", "mail": "mailonly@example.com",
+                               "displayName": "Mail Only"})
+        answer = self.resolver.lookup(self.ACTORS[0], "mailonly@example.com")
+        self.assertEqual((answer.code, answer.why), ("rate_limited", "graph_ceiling"))
+        self.assertEqual(len(self.api.calls("GET")), 6)
+
+
+class ResolverCacheBound(_Directory):
+    """The positive cache is bounded by DIRECTORY_CACHE_MAX (1000 in code) and drops the oldest entry first.
+    The bound is tested at a small value, one request per fresh address: a thousand real connections in
+    one test exhaust the loopback ephemeral ports of the test host."""
+
+    USERS = tuple({"userPrincipalName": f"v{i}@example.com", "mail": f"v{i}@example.com",
+                   "displayName": f"V {i}"} for i in range(4))
+
+    def test_the_constants_are_the_contract_values(self):
+        self.assertEqual(self.gate.DIRECTORY_CACHE_TTL, 600)
+        self.assertEqual(self.gate.DIRECTORY_CACHE_MAX, 1000)
+
+    def test_the_oldest_entry_is_dropped_at_the_bound(self):
+        with mock.patch.object(self.gate, "DIRECTORY_CACHE_MAX", 3):
+            for i in range(3):
+                self.assertEqual(self.resolver.lookup("owner@example.com", f"v{i}@example.com").code, "ok")
+            self.assertEqual(self.resolver.lookup("owner@example.com", "v3@example.com").code, "ok")
+            self.assertEqual(len(self.resolver._cache), 3)
+            before = len(self.api.calls("GET"))
+            self.assertEqual(self.resolver.lookup("owner@example.com", "v2@example.com").code, "ok")
+            self.assertEqual(len(self.api.calls("GET")), before)
+            self.assertEqual(self.resolver.lookup("owner@example.com", "v0@example.com").code, "ok")
+            self.assertEqual(len(self.api.calls("GET")), before + 1)
 
 
 if __name__ == "__main__":
