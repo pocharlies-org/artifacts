@@ -9,12 +9,16 @@ re-resolution, and the global Graph ceiling. Run:
 """
 
 import ast
+import contextlib
 import importlib.util
 import logging
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -203,6 +207,365 @@ class GraphBaseUrl(_SecretDir):
                     share.load_gate_with_env(**enabled_env(self.secret, GATE_GRAPH_API_OVERRIDE=value))
                 with self.assertRaises(RuntimeError):
                     share.load_gate_with_env(**enabled_env(self.secret, GATE_GRAPH_LOGIN_OVERRIDE=value))
+
+
+@contextlib.contextmanager
+def env_set(**values):
+    """Set some environment names for a block and restore exactly those (never a wholesale swap)."""
+    saved = {name: os.environ.get(name) for name in values}
+    try:
+        for name, value in values.items():
+            os.environ[name] = value
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+class _Capture(logging.Handler):
+    """Collects every record the root logger sees, formatted, at every level."""
+
+    def __init__(self):
+        super().__init__(level=0)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+class _RecordingLock:
+    """A context manager lock that counts how many holders it has right now and in total."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.held = 0
+        self.acquired = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self.held += 1
+        self.acquired += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.held -= 1
+        self._lock.release()
+
+
+class _Directory(_SecretDir):
+    """Two loopback stubs, the gate loaded against them, a fake clock and one GraphClient."""
+
+    USERS = ()
+
+    def setUp(self):
+        super().setUp()
+        self.login = share.FakeGraph("login")
+        self.api = share.FakeGraph("api", self.USERS)
+        self.addCleanup(self.login.close)
+        self.addCleanup(self.api.close)
+        self.gate = share.load_gate_with_env(**share.share_env(self.login, self.api, self.secret))
+        self.clock = share.FakeClock()
+        self.client = self.gate.GraphClient(self.gate.SHARE, clock=self.clock)
+
+    def new_client(self):
+        return self.gate.GraphClient(self.gate.SHARE, clock=self.clock)
+
+
+ALICE = {"userPrincipalName": "alice@example.com", "mail": "alice@example.com", "displayName": "Alice Example"}
+PAT = {"userPrincipalName": "o'brien@example.org", "mail": "o'brien@example.com", "displayName": "Pat OBrien"}
+
+
+class GraphCalls(_Directory):
+    """One lookup makes exactly the calls of the contract: a token POST, the UPN GET, and the mail GET only
+    after a 404 on the UPN form."""
+
+    USERS = (PAT, ALICE)
+
+    def test_mail_fallback_after_a_404_makes_the_exact_requests(self):
+        self.assertEqual(self.client.lookup("o'brien@example.com"),
+                         [{"upn": "o'brien@example.org", "name": "Pat OBrien"}])
+        tokens = self.login.calls("POST")
+        self.assertEqual([t["path"] for t in tokens], [f"/{share.TENANT}/oauth2/v2.0/token"])
+        form = urllib.parse.parse_qs(tokens[0]["body"].decode("ascii"))
+        self.assertEqual(form["scope"], ["https://graph.microsoft.com/.default"])
+        self.assertEqual(form["grant_type"], ["client_credentials"])
+        self.assertEqual(form["client_id"], [share.CLIENT])
+        gets = self.api.calls("GET")
+        self.assertEqual([g["path"] for g in gets], ["/v1.0/users/o%27brien%40example.com", "/v1.0/users"])
+        self.assertEqual(gets[0]["query"], "$select=id,userPrincipalName,displayName,mail")
+        mail_query = urllib.parse.parse_qs(gets[1]["query"])
+        self.assertEqual(mail_query["$filter"], ["mail eq 'o''brien@example.com'"])
+        self.assertEqual(mail_query["$top"], ["2"])
+        for get in gets:
+            self.assertNotIn("$search", get["query"])
+            self.assertNotIn("startswith", get["query"])
+
+    def test_direct_hit_is_one_get_and_the_token_is_reused(self):
+        self.assertEqual(self.client.lookup("alice@example.com"), [{"upn": "alice@example.com", "name": "Alice Example"}])
+        self.client.lookup("alice@example.com")
+        self.assertEqual(len(self.login.calls("POST")), 1)
+        self.assertEqual(len(self.api.calls("GET")), 2)
+
+    def test_no_match_and_two_matches(self):
+        self.assertEqual(self.client.lookup("nobody@example.com"), [])
+        self.api.users.append({"userPrincipalName": "twin2@example.org", "mail": "shared@example.com",
+                               "displayName": "Twin Two"})
+        self.api.users.append({"userPrincipalName": "twin1@example.org", "mail": "shared@example.com",
+                               "displayName": "Twin One"})
+        self.assertEqual(len(self.client.lookup("shared@example.com")), 2)
+
+    def test_only_the_four_fields_are_read_and_next_link_is_ignored(self):
+        users = self.client.lookup("alice@example.com")
+        self.assertEqual(set(users[0]), {"upn", "name"})
+
+
+class GraphOpener(_Directory):
+    """No redirect is followed, no environment proxy is used, and each credential goes to one host only."""
+
+    USERS = (ALICE,)
+
+    def test_redirect_on_the_graph_host_is_an_error_and_its_target_is_not_requested(self):
+        target = share.FakeGraph("api", (ALICE,))
+        self.addCleanup(target.close)
+        self.api.behaviour = {"redirect_to": target.url + "/v1.0/users/alice%40example.com"}
+        with self.assertRaises(self.gate._GraphUnavailable):
+            self.client.lookup("alice@example.com")
+        self.assertEqual(target.calls(), [])
+
+    def test_redirect_on_the_login_host_is_an_error_and_its_target_is_not_requested(self):
+        target = share.FakeGraph("login")
+        self.addCleanup(target.close)
+        self.login.behaviour = {"redirect_to": target.url + f"/{share.TENANT}/oauth2/v2.0/token"}
+        with self.assertRaises(self.gate._GraphUnavailable):
+            self.client.lookup("alice@example.com")
+        self.assertEqual(target.calls(), [])
+        self.assertEqual(self.api.calls(), [])
+
+    def test_environment_proxies_are_never_used(self):
+        dead = "http://127.0.0.1:9"
+        with env_set(HTTP_PROXY=dead, HTTPS_PROXY=dead, http_proxy=dead, https_proxy=dead):
+            self.assertEqual(len(self.client.lookup("alice@example.com")), 1)
+        self.assertEqual(len(self.api.calls("GET")), 1)
+
+    def test_secret_goes_to_the_login_host_and_the_bearer_token_to_the_graph_host(self):
+        self.client.lookup("alice@example.com")
+        token_call = self.login.calls("POST")[0]
+        self.assertIsNone(token_call["auth"])
+        self.assertIn(share.FIXTURE_SECRET.encode(), token_call["body"])
+        for call in self.api.calls():
+            self.assertEqual(call["auth"], "Bearer " + share.FIXTURE_TOKEN)
+            self.assertNotIn(share.FIXTURE_SECRET, call["path"] + call["query"])
+        for call in self.login.calls():
+            self.assertNotIn(share.FIXTURE_TOKEN.encode(), call["body"])
+
+
+class GraphBounds(_Directory):
+    """The time and size bounds of the contract: one upstream call per failure, a pause capped at 60 seconds."""
+
+    USERS = (ALICE,)
+
+    def test_production_bounds(self):
+        self.assertLessEqual(self.gate.GRAPH_TIMEOUT_SECONDS, 5)
+        self.assertLessEqual(self.gate.GRAPH_TOTAL_SECONDS, 10)
+        self.assertEqual(self.gate.GRAPH_BODY_MAX, 64 * 1024)
+        self.assertEqual(self.gate.GRAPH_RETRY_AFTER_MAX, 60)
+
+    def test_a_hung_answer_costs_one_call_and_is_unavailable(self):
+        self.api.behaviour = {"hang": 2}
+        with mock.patch.object(self.gate, "GRAPH_TIMEOUT_SECONDS", 0.5), \
+                mock.patch.object(self.gate, "GRAPH_TOTAL_SECONDS", 1):
+            with self.assertRaises(self.gate._GraphUnavailable):
+                self.client.lookup("alice@example.com")
+        self.assertEqual(len(self.api.calls("GET")), 1)
+
+    def test_an_oversized_answer_costs_one_call_and_is_unavailable(self):
+        self.api.behaviour = {"oversize": True}
+        with self.assertRaises(self.gate._GraphUnavailable):
+            self.client.lookup("alice@example.com")
+        self.assertEqual(len(self.api.calls("GET")), 1)
+
+    def test_retry_after_pauses_for_at_most_sixty_seconds_without_a_retry(self):
+        self.api.behaviour = {"status": 429, "retry_after": "120"}
+        with self.assertRaises(self.gate._GraphUnavailable):
+            self.client.lookup("alice@example.com")
+        self.assertEqual(len(self.api.calls("GET")), 1)
+        self.clock.advance(30)
+        with self.assertRaises(self.gate._GraphUnavailable):
+            self.client.lookup("alice@example.com")
+        self.assertEqual(len(self.api.calls("GET")), 1)
+        self.clock.advance(31)
+        self.api.behaviour = {}
+        self.assertEqual(len(self.client.lookup("alice@example.com")), 1)
+        self.assertEqual(len(self.api.calls("GET")), 2)
+
+
+class GraphSecretFile(_Directory):
+    """The secret file is read at every refresh, its value rule is strict, and an unusable file sends nothing."""
+
+    USERS = (ALICE,)
+
+    def test_a_rewritten_file_is_used_at_the_next_refresh_without_a_restart(self):
+        self.client.lookup("alice@example.com")
+        share.write_secret(os.path.dirname(self.secret), "rotated-secret-0002")
+        self.clock.advance(3600)
+        self.client.lookup("alice@example.com")
+        forms = [urllib.parse.parse_qs(c["body"].decode("ascii"))["client_secret"][0]
+                 for c in self.login.calls("POST")]
+        self.assertEqual(forms, [share.FIXTURE_SECRET, "rotated-secret-0002"])
+
+    def test_surrounding_ascii_whitespace_is_stripped(self):
+        share.write_secret(os.path.dirname(self.secret), b" \t secret-value-0003 \r\n")
+        self.new_client().lookup("alice@example.com")
+        form = urllib.parse.parse_qs(self.login.calls("POST")[-1]["body"].decode("ascii"))
+        self.assertEqual(form["client_secret"], ["secret-value-0003"])
+
+    def test_an_unusable_file_is_unavailable_and_nothing_is_sent_to_the_login_host(self):
+        folder = os.path.dirname(self.secret)
+        cases = {
+            "missing": None,
+            "empty": b"",
+            "only whitespace": b" \t\r\n",
+            "inner space": b"abc def",
+            "257 characters": b"a" * 257,
+            "control character": b"ab\x01cd",
+            "NBSP": " abc".encode("utf-8"),
+            "non-ASCII": "sécret".encode("utf-8"),
+            "over 64 KiB": b"a" * (64 * 1024 + 1),
+        }
+        for label, value in cases.items():
+            with self.subTest(label):
+                if value is None:
+                    os.remove(self.secret)
+                else:
+                    share.write_secret(folder, value)
+                before = len(self.login.calls("POST"))
+                with self.assertRaises(self.gate._GraphUnavailable):
+                    self.new_client().lookup("alice@example.com")
+                self.assertEqual(len(self.login.calls("POST")), before)
+                if value is None:
+                    share.write_secret(folder, share.FIXTURE_SECRET)
+
+    def test_a_missing_file_does_not_stop_the_gate_at_import(self):
+        gate = share.load_gate_with_env(**share.share_env(self.login, self.api,
+                                                          os.path.join(os.path.dirname(self.secret), "absent")))
+        self.assertIsNotNone(gate.SHARE)
+
+
+class GraphNoLeak(_Directory):
+    """Sentinel secret and token: no log line, exception text or result contains either."""
+
+    USERS = (ALICE,)
+    SENTINEL_SECRET = "sentinel-secret-7f3a9c2e5b1d"
+
+    def setUp(self):
+        super().setUp()
+        share.write_secret(os.path.dirname(self.secret), self.SENTINEL_SECRET)
+        self.capture = _Capture()
+        root = logging.getLogger()
+        self.addCleanup(root.removeHandler, self.capture)
+        self.addCleanup(root.setLevel, root.level)
+        root.addHandler(self.capture)
+        root.setLevel(0)
+
+    def assertNoSentinel(self, text):
+        self.assertNotIn(self.SENTINEL_SECRET, text)
+        self.assertNotIn(share.FIXTURE_TOKEN, text)
+
+    def test_token_failure_logs_a_fixed_code_status_and_error_only(self):
+        self.login.behaviour = {"token_status": 401}
+        with self.assertRaises(self.gate._GraphUnavailable) as caught:
+            self.client.lookup("alice@example.com")
+        joined = "\n".join(self.capture.lines)
+        self.assertIn("code=graph_token status=401 error=invalid_client", joined)
+        self.assertNoSentinel(joined)
+        self.assertNoSentinel(str(caught.exception))
+
+    def test_graph_failure_and_token_do_not_reach_any_log_line(self):
+        self.api.behaviour = {"status": 500}
+        with self.assertRaises(self.gate._GraphUnavailable):
+            self.client.lookup("alice@example.com")
+        joined = "\n".join(self.capture.lines)
+        self.assertIn("code=graph_http status=500", joined)
+        self.assertNoSentinel(joined)
+
+    def test_a_successful_lookup_logs_nothing_with_the_secret(self):
+        self.client.lookup("alice@example.com")
+        self.assertNoSentinel("\n".join(self.capture.lines))
+
+
+class GraphLockDiscipline(_Directory):
+    """No gate lock is held across a token or Graph call, and the token refresh is single-flight."""
+
+    USERS = (ALICE,)
+
+    def test_no_gate_lock_is_held_while_the_login_or_graph_host_is_called(self):
+        acl_lock, grant_guard = _RecordingLock(), _RecordingLock()
+        for name, lock in (("_acl_lock", acl_lock), ("_grant_locks_guard", grant_guard)):
+            patcher = mock.patch.object(self.gate, name, lock)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        seen = []
+
+        def record(_):
+            seen.append(acl_lock.held + grant_guard.held)
+
+        self.login.on_request = record
+        self.api.on_request = record
+        self.client.lookup("alice@example.com")
+        self.client.lookup("nobody@example.com")
+        self.assertGreaterEqual(len(seen), 4)
+        self.assertEqual(seen, [0] * len(seen))
+        self.assertEqual(acl_lock.acquired + grant_guard.acquired, 0)
+
+    def test_concurrent_lookups_share_one_token_request(self):
+        self.login.behaviour = {"expires_in": 3600}
+        self.api.users.extend({"userPrincipalName": f"user{i}@example.com", "mail": f"user{i}@example.com",
+                               "displayName": f"User {i}"} for i in range(4))
+        self.login.on_request = lambda _: time.sleep(0.3)
+        results, errors = [], []
+        start = threading.Barrier(4)
+
+        def run(i):
+            try:
+                start.wait()
+                results.append(self.client.lookup(f"user{i}@example.com"))
+            except Exception as e:  # collected and asserted below, so no thread dies silently
+                errors.append(e)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        self.assertEqual(len(self.login.calls("POST")), 1)
+
+    def test_a_waiter_gives_up_after_the_total_bound(self):
+        started = threading.Event()
+        self.login.on_request = lambda _: started.set()
+        self.login.behaviour = {"hang": 1.5}
+        holder = threading.Thread(target=lambda: self._swallow(self.client.lookup, "alice@example.com"))
+        with mock.patch.object(self.gate, "GRAPH_TOTAL_SECONDS", 0.3), \
+                mock.patch.object(self.gate, "GRAPH_TIMEOUT_SECONDS", 3):
+            holder.start()
+            self.assertTrue(started.wait(5))
+            began = time.monotonic()
+            with self.assertRaises(self.gate._GraphUnavailable):
+                self.client.lookup("alice@example.com")
+            self.assertLess(time.monotonic() - began, 1.2)
+        holder.join(10)
+        self.assertEqual(len(self.login.calls("POST")), 1)
+
+    @staticmethod
+    def _swallow(fn, *args):
+        try:
+            fn(*args)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

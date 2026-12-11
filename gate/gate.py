@@ -615,6 +615,244 @@ def _read_graph_secret(path):
     return value.decode("ascii")
 
 
+class _GraphUnavailable(Exception):
+    """The directory cannot answer: the caller answers directory_unavailable. Carries no text."""
+
+
+class _GraphLimited(Exception):
+    """The global ceiling on Graph-host requests is spent: the caller answers rate_limited."""
+
+    def __init__(self, retry_after):
+        super().__init__()
+        self.retry_after = retry_after
+
+
+class _WindowCounter:
+    """Charges in a sliding window, in memory: at most `max_n` charges per key within `window` seconds.
+    A charge with an `ident` already charged in the window is free (the distinct-address budget); a
+    charge without one always counts. Keys are bounded: the oldest is dropped. The lock covers the
+    dictionaries only; nothing that does I/O runs under it."""
+
+    def __init__(self, max_n, window, clock, max_keys):
+        self._max_n = max_n
+        self._window = window
+        self._clock = clock
+        self._max_keys = max_keys
+        self._keys = OrderedDict()   # key -> OrderedDict(ident -> time the charge leaves)
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def charge(self, key, ident=None):
+        """(allowed, retry_after_seconds). When refused, retry_after is when the oldest charge leaves."""
+        now = self._clock()
+        with self._lock:
+            entries = self._keys.get(key)
+            if entries is None:
+                if len(self._keys) >= self._max_keys:
+                    self._keys.popitem(last=False)
+                entries = self._keys[key] = OrderedDict()
+            for old in [k for k, leaves in entries.items() if leaves <= now]:
+                del entries[old]
+            if ident is not None and ident in entries:
+                return True, 0
+            if len(entries) >= self._max_n:
+                oldest = next(iter(entries.values()))
+                return False, max(1, math.ceil(oldest - now))
+            self._seq += 1
+            entries[self._seq if ident is None else ident] = now + self._window
+            return True, 0
+
+    def count(self, key):
+        """The charges of `key` still inside the window."""
+        now = self._clock()
+        with self._lock:
+            return sum(1 for leaves in self._keys.get(key, {}).values() if leaves > now)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx from the login or the Graph host is an error: its Location is never requested."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _graph_opener():
+    """The directory's own opener: no environment proxy, no redirect, default TLS verification."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                       urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+
+_DIGITS_RE = re.compile(r"[0-9]{1,6}")
+_ERROR_CODE_RE = re.compile(r"[a-z_]{1,40}")
+
+
+def _json_object(raw):
+    """The JSON object in `raw`, or None."""
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _error_code(raw):
+    """The `error` code of a failed token answer when it is a short lower-case word, else '-'."""
+    obj = _json_object(raw)
+    code = obj.get("error") if obj else None
+    return code if isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code) else "-"
+
+
+def _retry_after_seconds(value):
+    """A Retry-After in seconds, at most GRAPH_RETRY_AFTER_MAX; 0 when it is not a plain number."""
+    return min(int(value), GRAPH_RETRY_AFTER_MAX) if _DIGITS_RE.fullmatch(value or "") else 0
+
+
+def _read_capped(response, deadline, clock):
+    """The body of a response: at most GRAPH_BODY_MAX bytes, and only until `deadline`."""
+    read = getattr(response, "read1", response.read)
+    out = bytearray()
+    while True:
+        if clock() > deadline:
+            raise _GraphUnavailable()
+        chunk = read(8192)
+        if not chunk:
+            return bytes(out)
+        out += chunk
+        if len(out) > GRAPH_BODY_MAX:
+            raise _GraphUnavailable()
+
+
+def _graph_user(obj):
+    """The fields the lookup reads from one user object, or None when it has no usable UPN."""
+    upn = obj.get("userPrincipalName") if isinstance(obj, dict) else None
+    if not isinstance(upn, str):
+        return None
+    name = obj.get("displayName")
+    return {"upn": upn, "name": name if isinstance(name, str) else ""}
+
+
+class GraphClient:
+    """The directory's only HTTP client: a client-credentials token and exact user lookups, against
+    the two hosts of the chart contract. Stdlib only, no retry, no redirect, no environment proxy.
+    Each call has a socket timeout and a total time bound, and each answer is read under a size cap.
+    A failure raises a text-free exception; the log keeps a fixed code, the HTTP status and the
+    token endpoint's error code, never a body or an exception message."""
+
+    def __init__(self, cfg, clock=time.monotonic, opener=None):
+        self._cfg = cfg
+        self._clock = clock
+        self._opener = opener or _graph_opener()
+        self._token = None                 # (bearer token, time to refresh it at)
+        self._token_lock = threading.Lock()
+        self._paused_until = 0.0
+        self._ceiling = _WindowCounter(cfg.graph_ceiling, GRAPH_CEILING_WINDOW, clock, 1)
+
+    def lookup(self, addr):
+        """The users an exact lookup of one folded address finds: [] (no match), [user], or two users
+        (ambiguous). The UPN form is asked first; the mail form only after a 404."""
+        status, obj = self._graph_json(graph_user_url(self._cfg.api_base, addr))
+        if status == 200:
+            user = _graph_user(obj)
+            return [user] if user else []
+        status, obj = self._graph_json(graph_mail_url(self._cfg.api_base, addr))
+        values = obj.get("value") if status == 200 and obj else None
+        if not isinstance(values, list):
+            raise _GraphUnavailable()
+        return [user for user in (_graph_user(value) for value in values) if user]
+
+    def _graph_json(self, url):
+        """One request to the Graph host: (200, JSON object) or (404, None). Anything else raises."""
+        if self._clock() < self._paused_until:
+            raise _GraphUnavailable()
+        allowed, retry_after = self._ceiling.charge("graph")
+        if not allowed:
+            raise _GraphLimited(retry_after)
+        token = self._bearer()
+        status, retry, raw = self._send(url, None, {"Accept": "application/json",
+                                                    "Authorization": "Bearer " + token})
+        if status == 404:
+            return 404, None
+        if status == 200:
+            obj = _json_object(raw)
+            if obj is not None:
+                return 200, obj
+            LOG.warning("share directory lookup failed code=graph_body status=%s", status)
+            raise _GraphUnavailable()
+        if status == 429:
+            self._paused_until = self._clock() + _retry_after_seconds(retry)
+        LOG.warning("share directory lookup failed code=graph_http status=%s", status)
+        raise _GraphUnavailable()
+
+    def _bearer(self):
+        """The app-only bearer token, kept until TOKEN_EARLY_EXPIRY seconds before it expires. One
+        caller fetches it at a time; a waiter gives up after GRAPH_TOTAL_SECONDS."""
+        held = self._token
+        if held is not None and self._clock() < held[1]:
+            return held[0]
+        if not self._token_lock.acquire(timeout=GRAPH_TOTAL_SECONDS):
+            raise _GraphUnavailable()
+        try:
+            held = self._token
+            if held is not None and self._clock() < held[1]:
+                return held[0]
+            self._token = self._fetch_token()
+            return self._token[0]
+        finally:
+            self._token_lock.release()
+
+    def _fetch_token(self):
+        """(token, time to refresh it at) from the login host. The secret is read from its file now and
+        sent to the login host only; an unusable file sends nothing."""
+        cfg = self._cfg
+        secret = _read_graph_secret(cfg.secret_file)
+        if secret is None:
+            LOG.warning("share directory unavailable code=secret_unusable")
+            raise _GraphUnavailable()
+        body = urllib.parse.urlencode({"client_id": cfg.client_id, "client_secret": secret,
+                                       "grant_type": "client_credentials", "scope": GRAPH_SCOPE}).encode()
+        status, _, raw = self._send(graph_token_url(cfg.login_base, cfg.tenant_id), body,
+                                    {"Content-Type": "application/x-www-form-urlencoded",
+                                     "Accept": "application/json"})
+        if status != 200:
+            LOG.warning("share directory token failed code=graph_token status=%s error=%s",
+                        status, _error_code(raw))
+            raise _GraphUnavailable()
+        obj = _json_object(raw) or {}
+        token, lifetime = obj.get("access_token"), obj.get("expires_in")
+        if not isinstance(token, str) or not token or type(lifetime) is not int:
+            LOG.warning("share directory token failed code=graph_token_body status=%s", status)
+            raise _GraphUnavailable()
+        return token, self._clock() + lifetime - TOKEN_EARLY_EXPIRY
+
+    def _send(self, url, data, headers):
+        """(status, Retry-After, body) of one request. A non-2xx answer comes back as its status, with
+        its body read under the same caps when it can be. A transport failure or an unreadable 2xx is
+        _GraphUnavailable; the log names only the exception's class."""
+        deadline = self._clock() + GRAPH_TOTAL_SECONDS
+        request = urllib.request.Request(url, data=data, headers=headers,
+                                         method="GET" if data is None else "POST")
+        try:
+            response = self._opener.open(request, timeout=GRAPH_TIMEOUT_SECONDS)
+        except urllib.error.HTTPError as e:
+            retry = e.headers.get("Retry-After") or ""
+            try:
+                body = _read_capped(e, deadline, self._clock)
+            except (_GraphUnavailable, OSError, http.client.HTTPException):
+                body = b""
+            finally:
+                e.close()
+            return e.code, retry, body
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            LOG.warning("share directory request failed code=graph_transport exc=%s", type(e).__name__)
+            raise _GraphUnavailable() from None
+        with response:
+            try:
+                return response.status, "", _read_capped(response, deadline, self._clock)
+            except (OSError, http.client.HTTPException) as e:
+                LOG.warning("share directory request failed code=graph_read exc=%s", type(e).__name__)
+                raise _GraphUnavailable() from None
+
+
 # --------------------------------------------------------------------------------------------
 # Tokens: signed (HMAC-SHA256, base64url payload . base64url signature). Used for approve/deny
 # links (with exp) and CSRF tokens (with u/a/t binding). Never a secret itself: the key is.
