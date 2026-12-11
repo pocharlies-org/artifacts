@@ -114,17 +114,19 @@ import http.client
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
@@ -166,6 +168,15 @@ def _positive_int_env(name, default):
     raw = _env(name, str(default)).strip()
     if not re.fullmatch(r"[1-9][0-9]{0,5}", raw):
         raise RuntimeError(f"{name} must be a whole number from 1 to 999999, got {raw!r}")
+    return int(raw)
+
+
+def _bounded_int_env(name, default, lowest, highest):
+    """A whole number from `lowest` to `highest` from the environment (default when unset); the gate
+    refuses to start on anything else."""
+    raw = _env(name, str(default)).strip()
+    if not re.fullmatch(r"[0-9]{1,6}", raw) or not lowest <= int(raw) <= highest:
+        raise RuntimeError(f"{name} must be a whole number from {lowest} to {highest}, got {raw!r}")
     return int(raw)
 
 
@@ -270,6 +281,74 @@ ACL_CACHE_TTL = int(_env("GATE_ACL_CACHE_SECONDS", "15"))
 ACL_CACHE_MAX = max(1, int(_env("GATE_ACL_CACHE_MAX_ENTRIES", "10000")))
 LISTEN_PORT = int(_env("GATE_PORT", "8080"))           # public surface (see module docstring)
 AUTH_LISTEN_PORT = int(_env("GATE_AUTH_PORT", "8081"))  # forwardAuth decision endpoint only
+
+# Share directory (the owner-only Share feature): the exact Graph lookup that turns a typed address
+# into one company UPN. Off by default. With GATE_SHARE_ENABLED off none of the names below is read,
+# the directory is never built, and /_gate/share* keeps its usual 404. The chart renders the
+# GATE_SHARE_* and GATE_GRAPH_* names from gate.share.* values. The constants are fixed in code,
+# not settings: the two hosts, the timeouts, the caps and the windows.
+GRAPH_LOGIN_BASE = "https://login.microsoftonline.com"
+GRAPH_API_BASE = "https://graph.microsoft.com"
+GRAPH_SCOPE = "https://graph.microsoft.com/.default"
+GRAPH_SELECT = "id,userPrincipalName,displayName,mail"
+GRAPH_TIMEOUT_SECONDS = 5          # socket timeout of one call
+GRAPH_TOTAL_SECONDS = 10           # wall-clock bound of one call, and the longest a token waiter waits
+GRAPH_BODY_MAX = 64 * 1024         # a response over this size is an unusable answer
+GRAPH_RETRY_AFTER_MAX = 60         # a Graph Retry-After pauses further calls for at most this long
+GRAPH_CEILING_WINDOW = 600         # the global ceiling on Graph-host requests counts over this window
+GRAPH_INFLIGHT = 4                 # lookups that may wait on Graph at once; more answer directory_unavailable
+GRAPH_SECRET_FILE_MAX = 64 * 1024  # a secret file over this size is unusable
+TOKEN_EARLY_EXPIRY = 60            # the app-only token is refreshed this many seconds before it expires
+ADDRESS_MAX = 254                  # the longest address or UPN the grammar accepts
+DIRECTORY_CACHE_TTL = 600          # a resolved address is kept this long; a miss never is
+DIRECTORY_CACHE_MAX = 1000         # resolved addresses kept at most; the oldest goes first
+SHARE_BUDGET_WINDOW = 3600         # distinct cache-missing addresses per actor count over this window
+SHARE_BUDGET_KEYS = 10000          # actors the budget remembers; the oldest is dropped
+GRAPH_SECRET_FILE_DEFAULT = "/var/run/gate-graph/client-secret"   # the path the chart mounts the secret at
+_GRAPH_OVERRIDE_RE = re.compile(r"http://(127\.0\.0\.1|\[::1\]|localhost):([1-9][0-9]{0,4})")
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_DOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+ShareConfig = namedtuple("ShareConfig", "domains tenant_id client_id secret_file login_base api_base "
+                                        "lookup_budget graph_ceiling")
+
+
+def _graph_base(name, default):
+    """A Graph base URL: the constant, or a loopback override that tests use. An override is plain
+    http to 127.0.0.1, [::1] or localhost with a port; anything else stops the gate at startup."""
+    raw = _env(name, "")
+    if not raw:
+        return default
+    match = _GRAPH_OVERRIDE_RE.fullmatch(raw)
+    if match is None or int(match.group(2)) > 65535:
+        raise RuntimeError(f"{name} accepts only http://127.0.0.1, http://[::1] or http://localhost, with a port")
+    return raw
+
+
+def _share_config():
+    """The share directory's settings from the environment, or None when GATE_SHARE_ENABLED is off.
+    The gate refuses to start (RuntimeError) on any value outside the chart contract."""
+    if _env("GATE_SHARE_ENABLED", "false").lower() not in ("1", "true", "yes", "on"):
+        return None
+    domains = tuple(_env("GATE_SHARE_DOMAINS", "").split(","))
+    if domains == ("",):
+        raise RuntimeError("GATE_SHARE_DOMAINS is required when the share feature is on")
+    if not all(_DOMAIN_RE.fullmatch(domain) for domain in domains):
+        raise RuntimeError("GATE_SHARE_DOMAINS must be a comma list of lowercase ASCII domains")
+    tenant, client = _env("GATE_GRAPH_TENANT_ID", ""), _env("GATE_GRAPH_CLIENT_ID", "")
+    if _UUID_RE.fullmatch(tenant) is None or _UUID_RE.fullmatch(client) is None:
+        raise RuntimeError("GATE_GRAPH_TENANT_ID and GATE_GRAPH_CLIENT_ID must be UUIDs")
+    secret_file = _env("GATE_GRAPH_SECRET_FILE", GRAPH_SECRET_FILE_DEFAULT)
+    if not os.path.isabs(secret_file) or "\x00" in secret_file:
+        raise RuntimeError("GATE_GRAPH_SECRET_FILE must be an absolute path")
+    return ShareConfig(domains=domains, tenant_id=tenant.lower(), client_id=client.lower(),
+                       secret_file=secret_file,
+                       login_base=_graph_base("GATE_GRAPH_LOGIN_OVERRIDE", GRAPH_LOGIN_BASE),
+                       api_base=_graph_base("GATE_GRAPH_API_OVERRIDE", GRAPH_API_BASE),
+                       lookup_budget=_bounded_int_env("GATE_SHARE_LOOKUP_BUDGET", 100, 1, 500),
+                       graph_ceiling=_bounded_int_env("GATE_SHARE_GRAPH_CEILING", 300, 1, 10000))
+
+
+SHARE = _share_config()
 
 def _load_hmac_key(b64, path):
     """Load the HMAC key from base64 env (HMAC_KEY_B64) or a file (HMAC_KEY_FILE).
@@ -476,6 +555,64 @@ class MinioStateStore:
                                 json.dumps(obj, separators=(",", ":")).encode(), "application/json")
         if status not in (200, 204):
             raise ConnectionError(f"state put {rel}: HTTP {status}")
+
+
+# --------------------------------------------------------------------------------------------
+# Share directory: address grammar, Graph URLs, client secret file. The Graph client and the
+# resolver follow in this section. Stdlib only. The grammar is ASCII-only by construction: no
+# IGNORECASE, no .lower(), no \w, \d or isalnum() on an address or a UPN, and only ASCII space
+# and tab are stripped (a Unicode strip() would remove NBSP).
+# --------------------------------------------------------------------------------------------
+_ASCII_UPPER_TO_LOWER = {code: code + 32 for code in range(ord("A"), ord("Z") + 1)}
+_ADDRESS_RE = re.compile(r"[a-z0-9][a-z0-9._+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII)
+_GRAPH_SECRET_RE = re.compile(rb"[!-~]{1,256}")
+
+
+def address_fold(raw):
+    """The ASCII-folded address or UPN (A-Z to a-z only), or None when it is outside the grammar.
+    The checks run in this order: ASCII only, length, fold, then the pattern and the `..` rule."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip(" \t")
+    if not text.isascii() or len(text) > ADDRESS_MAX:
+        return None
+    text = text.translate(_ASCII_UPPER_TO_LOWER)
+    if ".." in text or _ADDRESS_RE.fullmatch(text) is None:
+        return None
+    return text
+
+
+def graph_token_url(login_base, tenant_id):
+    return f"{login_base}/{tenant_id}/oauth2/v2.0/token"
+
+
+def graph_user_url(api_base, upn):
+    """The UPN form of the exact lookup: the UPN is one path segment, strictly percent-encoded."""
+    return f"{api_base}/v1.0/users/{urllib.parse.quote(upn, safe='')}?$select={GRAPH_SELECT}"
+
+
+def graph_mail_url(api_base, addr):
+    """The mail form, asked only after a 404 on the UPN form: `mail eq '<addr>'` with the quote
+    doubled, the whole filter strictly encoded, and `$top=2` (one more than a single match)."""
+    flt = "mail eq '" + addr.replace("'", "''") + "'"
+    return f"{api_base}/v1.0/users?$filter={urllib.parse.quote(flt, safe='')}&$select={GRAPH_SELECT}&$top=2"
+
+
+def _read_graph_secret(path):
+    """The client secret from its file, or None when the file is unusable: missing, unreadable, over
+    GRAPH_SECRET_FILE_MAX bytes, or not 1 to 256 printable ASCII characters once the ASCII whitespace
+    at both ends is stripped. It is read at every token refresh, never cached, never logged."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(GRAPH_SECRET_FILE_MAX + 1)
+    except OSError:
+        return None
+    if len(raw) > GRAPH_SECRET_FILE_MAX:
+        return None
+    value = raw.strip(b" \t\r\n\f\v")
+    if _GRAPH_SECRET_RE.fullmatch(value) is None:
+        return None
+    return value.decode("ascii")
 
 
 # --------------------------------------------------------------------------------------------
@@ -1202,6 +1339,12 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
 _NAME_MAX = 128
 
 
+def clean_display_name(raw):
+    """A name cleaned for display: printable characters only (which drops bidi overrides), whitespace
+    collapsed, at most _NAME_MAX characters. '' when nothing is left."""
+    return " ".join("".join(ch for ch in raw if ch.isprintable()).split())[:_NAME_MAX].strip()
+
+
 def display_name_from_auth_headers(hdrs, email):
     """Display name for plugins (docs/plugins.md §1 `user.name`), from the `name` claim of the
     id_token that oauth2-proxy returns in the Authorization header of its /auth answer
@@ -1225,8 +1368,7 @@ def display_name_from_auth_headers(hdrs, email):
     raw = claims.get("name")
     if not isinstance(raw, str):
         return email
-    clean = " ".join("".join(ch for ch in raw if ch.isprintable()).split())[:_NAME_MAX].strip()
-    return clean or email
+    return clean_display_name(raw) or email
 
 
 # A directory guest's UPN carries `#EXT#` (`alice_example.org#EXT#@tenant.example`). The gate

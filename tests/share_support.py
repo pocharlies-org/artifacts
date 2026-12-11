@@ -56,24 +56,31 @@ def load_gate_with_env(**env):
     arguments; None removes a name). Every GATE_SHARE_* and GATE_GRAPH_* variable that is not given is
     removed for the import, so no test inherits the runner's environment. Import errors propagate. The
     process environment is restored afterwards; the module keeps the values it read at import."""
-    saved = dict(os.environ)
+    # Only the names this call sets are touched and restored: other threads (left by earlier tests)
+    # may read the process environment at any time, so it is never cleared wholesale.
+    changes = {name: None for name in os.environ if name.startswith(_SHARE_PREFIXES)}
+    for name, value in _IMPORT_ENV.items():
+        if name not in os.environ:
+            changes[name] = value
+    for name, value in env.items():
+        changes[name] = None if value is None else str(value)
+    saved = {name: os.environ.get(name) for name in changes}
     try:
-        for name in [n for n in os.environ if n.startswith(_SHARE_PREFIXES)]:
-            del os.environ[name]
-        for name, value in _IMPORT_ENV.items():
-            os.environ.setdefault(name, value)
-        for name, value in env.items():
+        for name, value in changes.items():
             if value is None:
                 os.environ.pop(name, None)
             else:
-                os.environ[name] = str(value)
+                os.environ[name] = value
         spec = importlib.util.spec_from_file_location(f"artifact_gate_share_{next(_LOAD_IDS)}", GATE_PATH)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
     finally:
-        os.environ.clear()
-        os.environ.update(saved)
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 class FakeClock:
