@@ -180,13 +180,23 @@ class MinioHandler(BaseHTTPRequestHandler):
 # answer 202 with ONLY X-Auth-Request-Preferred-Username, the misconfiguration the gate must fail
 # closed on (identity comes from X-Auth-Request-Email ONLY).
 # Display names: the real proxy (--set-authorization-header) returns the session's id_token in
-# the Authorization header of its 202; the gate reads only its `name` claim, for display.
+# the Authorization header of its 202; the gate derives the provider from its connector claim
+# and reads its `name` claim only for display.
 NAMES = {"alice": "Alice Example", "bob": "Bob Example"}
 
 
-def _fake_id_token(email, name):
+def _fake_id_token(email, name=None, connector="microsoft", email_verified=True,
+                   token_email=None, include_connector=True, signature="sig"):
     b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")
-    return f"{b({'alg': 'none'})}.{b({'email': email, 'name': name})}.sig"
+    claims = {"email": token_email if token_email is not None else email,
+              "email_verified": email_verified}
+    if connector is not None:
+        claims["federated_claims"] = {"connector_id": connector}
+    if not include_connector:
+        claims.pop("federated_claims", None)
+    if name is not None:
+        claims["name"] = name
+    return f"{b({'alg': 'none'})}.{b(claims)}.{signature}"
 
 
 USERS = {"alice": ("alice@example.com", ""),            # no groups claim (overage-ish)
@@ -219,14 +229,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_response(202)
-        if len(u) > 2 and not u[2]:
+        send_email = not (len(u) > 2 and not u[2])
+        connector = u[3] if len(u) > 3 else "microsoft"
+        token_opts = u[4] if len(u) > 4 and isinstance(u[4], dict) else {}
+        if not send_email:
             self.send_header("X-Auth-Request-Preferred-Username", u[0])
         else:
             self.send_header("X-Auth-Request-Email", u[0])
+            # every valid session answer carries the broker id_token (its connector claim is
+            # where the gate derives the provider from)
+            tok = _fake_id_token(u[0], NAMES.get(name), connector=connector, **token_opts)
+            self.send_header("Authorization", f"Bearer {tok}")
         if u[1]:
             self.send_header("X-Auth-Request-Groups", u[1])
-        if name in NAMES:
-            self.send_header("Authorization", f"Bearer {_fake_id_token(u[0], NAMES[name])}")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -268,6 +283,10 @@ class E2ETest(unittest.TestCase):
             "SLACK_BOT_TOKEN": "",  # -> LogNotifier (no external calls)
             "PUBLIC_HOST": "artifacts.test.invalid",
             "GATE_RATE_LIMIT_MAX": "2", "GATE_RATE_LIMIT_WINDOW_SECONDS": "3600",
+            "GATE_MICROSOFT_DOMAINS": "example.com",
+            "GATE_GOOGLE_DOMAINS": "example.org",
+            "GATE_DEX_CONNECTOR_MICROSOFT": "microsoft",
+            "GATE_DEX_CONNECTOR_GOOGLE": "google",
         })
         spec = importlib.util.spec_from_file_location("gate_e2e", os.path.join(ROOT, "gate", "gate.py"))
         cls.gate = importlib.util.module_from_spec(spec)
@@ -2942,6 +2961,231 @@ class E2ETest(unittest.TestCase):
         self.assertTrue(held)                                 # the proxy was asked
         self.assertLess(took, 3.0, took)
         self.assertGreater(took, 1.5, took)                   # and the 2 s timeout ended it
+
+
+    # -- provider-qualified identity: Google access and write paths -----------------------
+    @staticmethod
+    def _normalize_deny(body):
+        return re.sub(r'name=csrf value="[^"]*"', 'name=csrf value=""', body)
+
+    def _google_objects(self):
+        with OBJECTS_LOCK:
+            OBJECTS["u/gok/index.html"] = b"x"
+            OBJECTS["u/gok/.acl.json"] = json.dumps({
+                "owner": "owner@example.com", "users": ["google:alice@example.org"],
+                "groups": [], "expires": None}).encode()
+            OBJECTS["u/gbare/index.html"] = b"x"
+            OBJECTS["u/gbare/.acl.json"] = json.dumps({
+                "owner": "owner@example.com", "users": ["alice@example.org"],
+                "groups": [], "expires": None}).encode()
+            OBJECTS["u/gowner/index.html"] = b"x"
+            OBJECTS["u/gowner/.acl.json"] = json.dumps({
+                "owner": "google:alice@example.org",
+                "users": ["google:alice@example.org"], "groups": [], "expires": None}).encode()
+            OBJECTS["pub/gpub/index.html"] = b"x"
+            OBJECTS["pub/gpubacl/index.html"] = b"x"
+            OBJECTS["pub/gpubacl/.acl.json"] = json.dumps({
+                "owner": "owner@example.com", "users": ["google:alice@example.org"],
+                "groups": [], "expires": None}).encode()
+            OBJECTS["g/team/grun/index.html"] = b"x"
+            OBJECTS["g/team/grun/.acl.json"] = json.dumps({
+                "owner": "owner@example.com", "users": ["google:alice@example.org"],
+                "groups": [], "expires": None}).encode()
+
+    def _google_users(self):
+        USERS.update({
+            "g_alice": ("alice@example.org", "", True, "google"),
+            "g_bob": ("bob@example.org", "", True, "google"),
+            "g_out": ("out@example.net", "", True, "google"),
+            "g_guest": ("guest_example.org#EXT#@example.org", "", True, "google"),
+            "g_noconn": ("noconn@example.com", "", True, None),
+            "g_unk": ("unk@example.com", "", True, "other-id"),
+            "g_mismatch": ("mismatch@example.com", "", True, "microsoft",
+                           {"token_email": "other@example.com"}),
+            "g_unverified": ("unverified@example.com", "", True, "microsoft",
+                             {"email_verified": False}),
+        })
+
+    def test_google_access_matrix(self):
+        self._google_objects()
+        self._google_users()
+        buf = self.capture_log()
+        cases = [
+            ("listed_google_u", "g_alice", "/artifacts/u/gok/index.html",
+             200, None, "authz"),
+            ("unlisted_google_u", "g_bob", "/artifacts/u/gok/index.html",
+             403, "google-denied:not-listed", "authz"),
+            ("bare_entry_not_google", "g_alice", "/artifacts/u/gbare/index.html",
+             403, "google-denied:not-listed", "authz"),
+            ("outside_domain_uniform", "g_out", "/artifacts/u/gok/index.html",
+             403, "reason=domain-not-allowed", "identity"),
+            ("google_pub_no_acl", "g_alice", "/artifacts/pub/gpub/index.html",
+             403, "google-denied:pub", "authz"),
+            ("google_pub_acl_listed", "g_alice", "/artifacts/pub/gpubacl/index.html",
+             403, "google-denied:pub", "authz"),
+            ("google_group_artifact", "g_alice", "/artifacts/g/team/grun/index.html",
+             403, "google-denied:group-artifact", "authz"),
+            ("google_owner_listed", "g_alice", "/artifacts/u/gowner/index.html",
+             403, "google-denied:owner", "authz"),
+            ("guest_refused", "g_guest", "/artifacts/u/gok/index.html",
+             403, "reason=identity-malformed", "identity"),
+            ("provider_missing", "g_noconn", "/artifacts/u/gok/index.html",
+             403, "reason=provider-missing", "identity"),
+            ("provider_unknown", "g_unk", "/artifacts/u/gok/index.html",
+             403, "reason=provider-unknown", "identity"),
+            ("token_email_mismatch", "g_mismatch", "/artifacts/u/gok/index.html",
+             403, "reason=token-email-mismatch", "identity"),
+            ("email_unverified", "g_unverified", "/artifacts/u/gok/index.html",
+             403, "reason=email-unverified", "identity"),
+        ]
+        for name, sid, uri, want_status, want_reason, kind in cases:
+            start = len(buf.getvalue())
+            st, _body, _hdrs = self.auth(uri, sid)
+            segment = buf.getvalue()[start:]
+            self.assertEqual(st, want_status, name)
+            if want_reason:
+                self.assertIn(want_reason, segment, name)
+            reason = "-"
+            for line in segment.splitlines():
+                if want_reason and want_reason in line:
+                    m = re.search(r"reason=([^\s]+)", line)
+                    reason = m.group(1) if m else want_reason.lstrip("reason=")
+                    break
+            print("MATRIX", name, "sid=" + sid, "uri=" + uri,
+                  "status=" + str(st), "reason=" + reason)
+        # an outside-domain identity gets the same uniform 403 page for every key
+        for uri in ("/artifacts/u/gok/index.html", "/artifacts/u/gowner/index.html"):
+            st, body, _ = self.auth(uri, "g_out")
+            self.assertEqual(st, 403)
+            self.assertIn("Access refused", body)
+        # a listed Google identity is also allowed by the plugin authz answer
+        st, ans = self.plugin_authz("/artifacts/u/gok/index.html", sid="g_alice")
+        self.assertEqual((st, ans["allowed"], ans["reason"], ans["user"]["id"]),
+                         (200, True, "user", "google:alice@example.org"))
+        st, ans = self.plugin_authz("/artifacts/u/gok/index.html", sid="g_bob")
+        self.assertEqual((st, ans["allowed"], ans["reason"]), (200, False, "denied"))
+
+    def test_google_request_approve_flow_and_write_logs(self):
+        self._google_objects()
+        self._google_users()
+        USERS["g_req"] = ("carol@example.org", "", True, "google")
+        USERS["plainstr"] = ("stranger@example.com", "")
+        with OBJECTS_LOCK:
+            OBJECTS["u/gflow/report.html"] = b"x"
+            OBJECTS["u/gflow/.acl.json"] = json.dumps({
+                "owner": "owner@example.com", "users": [], "groups": [],
+                "expires": None}).encode()
+        buf = self.capture_log()
+        # the 403 page for an unlisted Google user equals the one for a Microsoft stranger
+        st_g, body_g, _ = self.auth("/artifacts/u/gflow/report.html", "g_bob")
+        st_m, body_m, _ = self.auth("/artifacts/u/gflow/report.html", "plainstr")
+        self.assertEqual((st_g, st_m), (403, 403))
+        self.assertEqual(self._normalize_deny(body_g), self._normalize_deny(body_m))
+        # 1) the Google user requests access from the deny page
+        st, page, _ = self.auth("/artifacts/u/gflow/report.html", "g_req")
+        self.assertEqual(st, 403)
+        csrf = re.search(r'name=csrf value="([^"]+)"', page).group(1)
+        st, page, _ = http(self.base + "/_gate/request", method="POST",
+                           data=urllib.parse.urlencode({
+                               "csrf": csrf, "artifact": "/artifacts/u/gflow/report.html"}),
+                           headers={"Content-Type": "application/x-www-form-urlencoded"},
+                           cookie="sid=g_req")
+        self.assertEqual(st, 200)
+        self.assertIn("Request sent", page)
+        with OBJECTS_LOCK:
+            req_keys = [k for k in OBJECTS if k.startswith("_gate/req/")]
+        self.assertEqual(len(req_keys), 1)
+        rec = json.loads(OBJECTS[req_keys[0]])
+        self.assertEqual(rec["requester"], "google:carol@example.org")
+        self.assertEqual(rec["provider"], "google")
+        # 2) a Google session cannot act on the owner's approve link
+        token = self.gate.make_action_token(rec["id"], "approve", self.gate._KEY,
+                                            int(time.time()))
+        url = self.base + "/_gate/approve?token=" + urllib.parse.quote(token, safe="")
+        st, body, _ = http(url, cookie="sid=g_alice")
+        self.assertEqual(st, 403)
+        self.assertIn("Not the owner", body)
+        with OBJECTS_LOCK:
+            self.assertEqual(json.loads(OBJECTS[req_keys[0]])["status"], "pending")
+        # 3) the Microsoft owner confirms and approves
+        st, page, _ = http(url, cookie="sid=owner")
+        self.assertEqual(st, 200)
+        self.assertIn("Confirm", page)
+        st, page, _ = http(url, method="POST",
+                           data=urllib.parse.urlencode({"token": token}),
+                           headers={"Content-Type": "application/x-www-form-urlencoded"},
+                           cookie="sid=owner")
+        self.assertEqual(st, 200)
+        with OBJECTS_LOCK:
+            acl = json.loads(OBJECTS["u/gflow/.acl.json"])
+        self.assertEqual(acl["users"], ["google:carol@example.org"])
+        self.assertEqual(acl["owner"], "owner@example.com")
+        self.assertNotIn("carol@example.org", acl["users"])
+        # 4) the next Google read is allowed and plugins see the canonical identity
+        st, _, _ = self.auth("/artifacts/u/gflow/report.html", "g_req")
+        self.assertEqual(st, 200)
+        st, ans = self.plugin_authz("/artifacts/u/gflow/report.html", sid="g_req")
+        self.assertEqual((st, ans["allowed"], ans["reason"], ans["user"]["id"]),
+                         (200, True, "user", "google:carol@example.org"))
+        out = buf.getvalue()
+        self.assertIn("requester=google:carol@example.org provider=google", out)
+        self.assertIn("action=approve", out)
+        self.assertIn("requester=google:carol@example.org requester_provider=google", out)
+        self.assertIn("authz user=google:carol@example.org provider=google", out)
+
+    def test_google_spoofed_headers_and_mismatched_token_cannot_read_or_write(self):
+        self._google_objects()
+        self._google_users()
+        with OBJECTS_LOCK:
+            before_keys = set(OBJECTS)
+            acl_before = OBJECTS["u/gok/.acl.json"]
+        # a visitor header claiming another identity is ignored; the proxy answer decides
+        st, _, _ = http(self.auth_base + "/_gate/auth",
+                        headers={"X-Forwarded-Method": "GET",
+                                 "X-Forwarded-Uri": "/artifacts/u/gok/index.html",
+                                 "X-Auth-Request-Email": "google:alice@example.org",
+                                 "X-Auth-Request-Groups": ""},
+                        cookie="sid=g_bob")
+        self.assertEqual(st, 403)
+        # a mismatched id_token is refused for reads and writes, with no state change
+        st, page, _ = self.auth("/artifacts/u/gok/index.html", "g_mismatch")
+        self.assertEqual(st, 403)
+        self.assertIn("Access refused", page)
+        st, ans = self.plugin_authz("/artifacts/u/gok/index.html", sid="g_mismatch")
+        self.assertEqual((st, ans["allowed"], ans["user"]["id"]), (200, False, None))
+        st, page, _ = http(self.base + "/_gate/request", method="POST",
+                           data=urllib.parse.urlencode({
+                               "csrf": "x", "artifact": "/artifacts/u/gok/index.html"}),
+                           headers={"Content-Type": "application/x-www-form-urlencoded"},
+                           cookie="sid=g_mismatch")
+        self.assertEqual(st, 403)
+        self.assertIn("Access refused", page)
+        with OBJECTS_LOCK:
+            self.assertEqual(set(OBJECTS), before_keys)
+            self.assertEqual(OBJECTS["u/gok/.acl.json"], acl_before)
+
+    def test_google_session_logs_carry_canonical_identity_without_token_secret(self):
+        self._google_objects()
+        self._google_users()
+        sentinel = "agent-sentinel-SECRET-value"
+        USERS["g_sentinel"] = ("alice@example.org", "", True, "google",
+                               {"signature": sentinel})
+        buf = self.capture_log()
+        st, _, hdrs = http(
+            self.auth_base + "/_gate/auth",
+            headers={"X-Forwarded-Method": "GET",
+                     "X-Forwarded-Uri": "/artifacts/u/gok/index.html"},
+            cookie="sid=g_sentinel; extra=" + sentinel)
+        self.assertEqual(st, 200)
+        self.assertNotIn(sentinel, " ".join(str(v) for v in hdrs.values()))
+        st, ans = self.plugin_authz("/artifacts/u/gok/index.html", sid="g_sentinel")
+        self.assertEqual((st, ans["allowed"], ans["user"]["id"]),
+                         (200, True, "google:alice@example.org"))
+        out = buf.getvalue()
+        self.assertIn("authz user=google:alice@example.org provider=google", out)
+        hits = [ln for ln in out.splitlines() if sentinel in ln]
+        self.assertEqual(hits, [])
+        print("SENTINEL_GREP hits=" + str(len(hits)))
 
 
 if __name__ == "__main__":

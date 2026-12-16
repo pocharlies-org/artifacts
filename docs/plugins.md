@@ -60,17 +60,19 @@ Always JSON. `200` with a decision, or an error status (§ table below).
 }
 ```
 
-- `user.id` — the UPN (`preferred_username` via the proxy's email claim); `null` for
-  anonymous. The identity: ACLs and attribution use it. `user.name` — the visitor's
+- `user.id` — the provider-qualified session identity: the ASCII-lowercased Entra UPN
+  (the verified `email` claim from the trusted oauth2-proxy `/auth` answer) for a
+  Microsoft session, or exactly `google:<ascii-lowercased-email>` for a Google session;
+  `null` for anonymous. ACLs and attribution use it unchanged. `user.name` — the visitor's
   **display name**: the OIDC `name` claim of the session's id_token, which oauth2-proxy
   returns in the `Authorization` header of its `/auth` answer (`--set-authorization-header`;
-  that endpoint is never routed publicly). Used only when the token is the same identity
-  (its `email`/`preferred_username`/`upn` equals `user.id`), trimmed to 128 printable
-  characters; otherwise, or without a `name` claim, it is `user.id`. Display only — never
-  decide anything on it. `"anonymous"` for anonymous. It is **untrusted text** from the
-  identity provider: control, bidi and zero-width characters are removed, but markup and
-  quotes pass through (`<img src=x onerror=...>` comes back as is), so escape it wherever
-  you render it, like any user input. `user.anonymous` — true when there
+  that endpoint is never routed publicly). Used only when the token's `email` matches the
+  session's verified email (ASCII-folded) and its connector maps to the session's provider,
+  trimmed to 128 printable characters; otherwise, or without a `name` claim, it is `user.id`.
+  Display only — never decide anything on it. `"anonymous"` for anonymous. It is **untrusted
+  text** from the identity provider: control, bidi and zero-width characters are removed,
+  but markup and quotes pass through (`<img src=x onerror=...>` comes back as is), so escape
+  it wherever you render it, like any user input. `user.anonymous` — true when there
   was no session.
 - `artifact.key` — the object key (no leading `/artifacts/`), the key the gate decided, already
   decoded once. Act on it as given and never decode it again: a second decode can turn the key
@@ -101,8 +103,13 @@ Always JSON. `200` with a decision, or an error status (§ table below).
   under `pub/` to `pub/.acl.json`. No ACL there: open to everyone, anonymous visitors included
   (anonymous read by design; anonymous answers need `GATE_ANONYMOUS_PUB_ENABLED`, see below).
 - **Refused identities**: a session whose identity contains `#EXT#` (a directory guest's
-  UPN) gets `allowed: false`, `reason: "denied"`, `user.id` and `user.name` null, for every
-  key; the gate's other endpoints refuse it with `403` too.
+  UPN), or whose trusted proxy answer lacks a valid provider/verified-email pair (closed
+  connector map, matching token email, verified email, valid ASCII address grammar and an
+  allowed per-provider domain), gets `allowed: false`, `reason: "denied"`, `user.id` and
+  `user.name` null, for every key; the gate's other endpoints refuse it with `403` too.
+  Authorization rules are unchanged by the provider-qualified identity: a Google session
+  matches only an exact `google:<email>` entry in `users` and is denied on `owner`,
+  `groups`, `pub/` and `g/<slug>/` artifacts.
 - **No existence leak**: `expired` and `object-missing` — and `artifact.expires`/`ttl` — are
   told only to a visitor who would otherwise be allowed (listed, owner, group member, or
   anonymous on a `pub/` key without ACL). Anyone else gets `denied` with `expires`/`ttl`

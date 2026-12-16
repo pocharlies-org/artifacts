@@ -4,31 +4,57 @@ artifact-gate — per-artifact authorization for an artifacts host.
 
 Role in the chain (Traefik IngressRoute `artifacts-routes`, ns minio):
 
-    browser ──(Entra cookie)──► Traefik ──forwardAuth──► THIS GATE ──/auth──► oauth2-proxy-artifacts
-                                        │                                        (Entra session check)
+    browser ──(session cookie)──► Traefik ──forwardAuth──► THIS GATE ──/auth──► oauth2-proxy
+                                        │                                        (Dex session check)
                                         └──(allowed)──► MinIO GET/HEAD, SigV4-signed by the gate
                                                          (Authorization/X-Amz-* from the forwardAuth
                                                          answer; see upstream_auth_headers)
 
 The gate answers Traefik's forwardAuth (`GET /_gate/auth`): it authenticates the visitor by calling
 oauth2-proxy's own `/auth` endpoint with the visitor's cookie (so it NEVER trusts client-supplied
-X-Auth-Request-* headers), then decides against the ACL at the artifact's root (acl_key_for):
-`u/<run>/.acl.json` for every key `u/<run>/...` and `g/<slug>/<run>/.acl.json` for every key
-`g/<slug>/<run>/...`, at any depth (a zip with subfolders is one artifact, one ACL):
+X-Auth-Request-* headers). oauth2-proxy checks the session with Dex, the OIDC broker that offers a
+Microsoft connector and, when configured, a Google connector. The trusted 202 answer carries the
+session's email header (`X-Auth-Request-Email`) and the Dex-issued id_token (`Authorization: Bearer
+<id_token>`), and the identity contract is:
 
-    { "owner": "<UPN>", "users": ["<UPN>", ...], "groups": ["<entra object id>", ...],
+  - Identity and provider are derived ONLY from that 202 answer. The provider is the closed
+    mapping of the id_token's `federated_claims.connector_id` through the configured env
+    (`GATE_DEX_CONNECTOR_MICROSOFT`, `GATE_DEX_CONNECTOR_GOOGLE`) to `microsoft` or `google`.
+    The id_token's `email` must be ASCII-equal to `X-Auth-Request-Email`, `email_verified` must
+    be true, the email must be ASCII, pass the shared address grammar and carry no `#EXT#`, and
+    its domain must be in that provider's configured domain list (`GATE_MICROSOFT_DOMAINS`,
+    `GATE_GOOGLE_DOMAINS`; an empty list disables that provider). Any missing, unknown,
+    mismatched, unverified or malformed value fails closed with the uniform 403 and a reason code
+    in the log (`provider-missing`, `provider-unknown`, `token-email-mismatch`,
+    `email-unverified`, `identity-malformed`, `domain-not-allowed`). A visitor header or an ACL
+    entry can never set the provider.
+  - A Microsoft session's identity is the ASCII-lowercased verified email (the bare Entra UPN;
+    existing `.acl.json` entries keep matching unchanged). A Google session's identity is
+    exactly `google:<ascii-lowercased-verified-email>`: it matches only that exact full-string
+    (ASCII-folded) entry in `users` and never a bare UPN entry, `owner`, `groups`, a `pub/`
+    key or a `g/<slug>/` artifact. `owner` matching and `groups` (Entra object ids) stay
+    Microsoft-only; a Microsoft session never matches a `google:` entry.
+  - The gate decides against the ACL at the artifact's root (acl_key_for): `u/<run>/.acl.json`
+    for every key `u/<run>/...` and `g/<slug>/<run>/.acl.json` for every key
+    `g/<slug>/<run>/...`, at any depth (a zip with subfolders is one artifact, one ACL):
+
+    { "owner": "<UPN>", "users": ["<UPN>" | "google:<email>", ...],
+      "groups": ["<entra object id>", ...],
       "expires": "YYYY-MM-DD" | ISO datetime | null }
 
-  - ACL allows: owner, any UPN in `users`, any member of any Entra object id in `groups`.
+  - ACL allows: owner (Microsoft only), any UPN in `users` for a Microsoft session, any
+    canonical `google:<email>` entry in `users` for a Google session, and any member of any
+    Entra object id in `groups` for a Microsoft session.
   - An `.acl.json` below the artifact root is never read and never served.
   - No artifact root (a key directly under `u/` or `g/<slug>/`, `acl/...`, anything outside the
     pub prefixes, `u/` and `g/`): deny, whatever ACL objects exist.
   - `pub/` is anonymous read by design (see "Anonymous pub/ reads" below): a `pub/` key whose
     root has no ACL is open to every caller, signed in or not; decide() gives a signed-in
-    caller that answer. A `pub/` ACL, where one exists (no publisher writes one), is the one at
-    the key's pub root: `pub/<run>/.acl.json` for `pub/<run>/...` at any depth, `pub/.acl.json`
-    for a single file directly under `pub/` (acl_key_for); decide() evaluates it for a
-    signed-in caller, and the anonymous decision refuses every key under it.
+    caller that answer, except a Google session, which is denied on every `pub/` key. A `pub/`
+    ACL, where one exists (no publisher writes one), is the one at the key's pub root:
+    `pub/<run>/.acl.json` for `pub/<run>/...` at any depth, `pub/.acl.json` for a single file
+    directly under `pub/` (acl_key_for); decide() evaluates it for a signed-in caller, and the
+    anonymous decision refuses every key under it.
   - Anything else without an ACL: deny (the request-access button on the deny page goes nowhere).
   - An identity containing `#EXT#` (a directory guest's UPN) is refused on every endpoint.
   - `expires` in the past: deny (still requestable: the owner still exists).
@@ -38,6 +64,10 @@ X-Auth-Request-* headers), then decides against the ACL at the artifact's root (
   - `pub/` takes no access requests and the gate never writes a `pub/` ACL: pub/ is
     anonymous-readable by design, so there is nothing to ask for; its deny page offers no
     request, the request POST is refused on the path alone and grant_access refuses it.
+  - Every gate write path stores the requester's canonical identity in `users` only (a
+    `google:<email>` entry for a Google requester, never a bare address, never `owner`); a
+    Google requester can never become owner. Logs carry the canonical identity, provider and
+    reason code, never a token or secret.
 
 Anonymous pub/ reads: `pub/` is anonymous read by design, for a host that is reachable on a
 private network only, never publicly (the chart refuses artifactsGate.anonymousPubEnabled with
@@ -169,6 +199,90 @@ def _positive_int_env(name, default):
     return int(raw)
 
 
+# --------------------------------------------------------------------------------------------
+# Identity grammar, ASCII fold and canonical Google identity (shared contract)
+# --------------------------------------------------------------------------------------------
+# ASCII-only fold: A-Z -> a-z and nothing else. str.lower()/casefold() would also fold non-ASCII
+# characters (for example the Kelvin sign to k), which must instead fail the grammar.
+_ASCII_FOLD_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                                  "abcdefghijklmnopqrstuvwxyz")
+_ADDRESS_MAX = 254
+# Address grammar, ASCII only (checked with isascii() and re.ASCII, no case-insensitive flag): local part
+# starts with an alphanumeric and continues with a-z 0-9 . _ + ' -; the domain is one or more
+# dot-separated labels of a-z 0-9 with inner hyphens. No double dot, no whitespace, no '#'.
+_ADDRESS_RE = re.compile(
+    r"[a-z0-9][a-z0-9._+'-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+",
+    re.ASCII,
+)
+# Domain grammar for configured domain lists and the domain part of an address.
+_DOMAIN_RE = re.compile(
+    r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+",
+    re.ASCII,
+)
+_CONNECTOR_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}", re.ASCII)
+
+
+def _ascii_fold(value):
+    """Lowercase ASCII A-Z only; every other character is left as it is."""
+    return value.translate(_ASCII_FOLD_TABLE)
+
+
+def parse_identity_address(raw):
+    """The ASCII-lowercased address when `raw` is a valid identity address, else None.
+
+    Order (fail closed): string; ASCII only; length 1..254; ASCII fold; no '..' or '#'; the
+    shared address grammar. No Unicode lowering, no case-insensitive regex, no trimming: a value with
+    surrounding whitespace is not an address."""
+    if not isinstance(raw, str) or not raw.isascii():
+        return None
+    if not raw or len(raw) > _ADDRESS_MAX:
+        return None
+    a = _ascii_fold(raw)
+    if ".." in a or "#" in a:
+        return None
+    if _ADDRESS_RE.fullmatch(a) is None:
+        return None
+    return a
+
+
+def canonical_google_identity(email):
+    """The canonical Google session identity `google:<ascii-lowercased-email>`, or None when
+    the email is malformed or carries a guest marker. The colon makes it impossible to be a
+    valid Entra UPN/email, so the two provider namespaces never collide."""
+    a = parse_identity_address(email)
+    if a is None or refused_identity(a):
+        return None
+    return "google:" + a
+
+
+def _parse_domain_list(name, raw):
+    """(tuple of unique lowercase domains) from a comma-separated env value; '' is (). Any empty
+    item, wildcard, non-ASCII, uppercase or non-domain value refuses to start the gate."""
+    raw = "" if raw is None else raw
+    if raw == "":
+        return ()
+    out = []
+    for item in raw.split(","):
+        if not item or not item.isascii() or _DOMAIN_RE.fullmatch(item) is None:
+            raise RuntimeError(f"{name} must be a comma-separated list of lowercase domains, "
+                               f"got {raw!r}")
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def _connector_id_env(name):
+    """A Dex connector id from the environment: empty when unset (that provider then has no
+    accepted connector and every session of it fails closed), else the connector id grammar
+    (^[a-z0-9][a-z0-9-]{0,31}$)."""
+    raw = (_env(name, "") or "")
+    if raw == "":
+        return ""
+    if _CONNECTOR_ID_RE.fullmatch(raw) is None:
+        raise RuntimeError(f"{name} must match ^[a-z0-9][a-z0-9-]{{0,31}}$, got {raw!r}")
+    return raw
+
+
 BUCKET = _env("GATE_BUCKET", "artifacts")
 # An S3 bucket name, as the chart requires (minio.bucket): it is written into every path the gate
 # reads, signs and redirects to, so the gate refuses to start on anything else.
@@ -270,6 +384,27 @@ ACL_CACHE_TTL = int(_env("GATE_ACL_CACHE_SECONDS", "15"))
 ACL_CACHE_MAX = max(1, int(_env("GATE_ACL_CACHE_MAX_ENTRIES", "10000")))
 LISTEN_PORT = int(_env("GATE_PORT", "8080"))           # public surface (see module docstring)
 AUTH_LISTEN_PORT = int(_env("GATE_AUTH_PORT", "8081"))  # forwardAuth decision endpoint only
+
+# Per-provider identity configuration (see the module docstring identity contract).
+# GATE_MICROSOFT_DOMAINS: comma-separated lowercase domains; empty refuses every Microsoft session.
+# GATE_GOOGLE_DOMAINS: comma-separated lowercase domains; empty/unset disables Google identities.
+# Malformed, empty item, wildcard, non-domain or non-ASCII in either list refuses to start.
+MICROSOFT_DOMAINS = _parse_domain_list("GATE_MICROSOFT_DOMAINS",
+                                       _env("GATE_MICROSOFT_DOMAINS", ""))
+GOOGLE_DOMAINS = _parse_domain_list("GATE_GOOGLE_DOMAINS",
+                                    _env("GATE_GOOGLE_DOMAINS", ""))
+# Closed connector map: Dex connector_id -> provider. Never default a missing or unknown
+# connector_id to Microsoft: an unset connector id leaves that provider unmapped and every
+# session of it is refused (provider-unknown, 403).
+DEX_CONNECTOR_MICROSOFT = _connector_id_env("GATE_DEX_CONNECTOR_MICROSOFT")
+DEX_CONNECTOR_GOOGLE = _connector_id_env("GATE_DEX_CONNECTOR_GOOGLE")
+if DEX_CONNECTOR_GOOGLE and DEX_CONNECTOR_GOOGLE == DEX_CONNECTOR_MICROSOFT:
+    raise RuntimeError("GATE_DEX_CONNECTOR_GOOGLE must differ from GATE_DEX_CONNECTOR_MICROSOFT")
+DEX_CONNECTOR_PROVIDERS = {}
+if DEX_CONNECTOR_MICROSOFT:
+    DEX_CONNECTOR_PROVIDERS[DEX_CONNECTOR_MICROSOFT] = "microsoft"
+if DEX_CONNECTOR_GOOGLE:
+    DEX_CONNECTOR_PROVIDERS[DEX_CONNECTOR_GOOGLE] = "google"
 
 def _load_hmac_key(b64, path):
     """Load the HMAC key from base64 env (HMAC_KEY_B64) or a file (HMAC_KEY_FILE).
@@ -533,7 +668,7 @@ def check_csrf(token, key, email, artifact, now, ttl=CSRF_TTL):
     p = verify_token(token, _derive_subkey(key, CSRF_SUBKEY_LABEL))
     if not p or p.get("purp") != "csrf":
         return False
-    if (p.get("u") or "").lower() != (email or "").lower():
+    if _ascii_fold(p.get("u") or "") != _ascii_fold(email or ""):
         return False
     if p.get("a") != artifact:
         return False
@@ -629,11 +764,55 @@ def acl_key_for(key, pub_prefixes=PUB_PREFIXES):
 PUB_OPEN_REASON = "pub: no ACL (anonymous read by design)"
 
 
-def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES):
-    """(allowed, reason). acl is the object at acl_key_for(key); None means it does not exist."""
+def _is_canonical_google_identity(value):
+    """True when `value` is exactly the canonical Google form `google:<valid address>`."""
+    if not isinstance(value, str) or not value.startswith("google:"):
+        return False
+    return canonical_google_identity(value[len("google:"):]) == value
+
+
+def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES,
+           provider="microsoft"):
+    """(allowed, reason). acl is the object at acl_key_for(key); None means it does not exist.
+
+    provider is the authenticated provider (`microsoft` or `google`; the default keeps existing
+    direct callers on the Microsoft rules). A Microsoft session matches bare owner/users entries
+    and Entra group ids exactly as before, never a `google:` entry. A Google session (identity
+    `google:<email>`) is allowed only by an exact full-string ASCII-fold match of that canonical
+    entry in `users`; it is refused before ACL matching on any `pub/` key, any `g/<slug>/`
+    artifact, an `owner` entry and anything that would rely on a groups claim."""
     if acl_key_for(key, pub_prefixes) is None:
         # no artifact root: no ACL can allow it, whatever objects exist (see acl_key_for)
         return False, "no-artifact-root: deny"
+    if provider not in ("microsoft", "google"):
+        return False, "unknown-provider"
+    if refused_identity(user_email):
+        return False, "identity-refused"
+    if provider == "google":
+        ident = _ascii_fold(user_email or "")
+        if not _is_canonical_google_identity(ident):
+            return False, "google-denied:not-listed"
+        if key.startswith(pub_prefixes):
+            return False, "google-denied:pub"
+        if key.startswith("g/"):
+            return False, "google-denied:group-artifact"
+        if acl is None:
+            return False, "google-denied:not-listed"
+        if not isinstance(acl, dict):
+            return False, "bad-acl"
+        exp = _parse_expires(acl.get("expires"))
+        if exp is not None and now > exp:
+            return False, "expired"
+        owner = acl.get("owner")
+        if isinstance(owner, str) and ident == _ascii_fold(owner):
+            return False, "google-denied:owner"
+        users = [_ascii_fold(u) for u in (acl.get("users") or []) if isinstance(u, str)]
+        if ident in users:
+            return True, "user"
+        if acl.get("groups"):
+            # A Google session never consults a groups claim (no Google groups audience).
+            return False, "google-denied:groups"
+        return False, "google-denied:not-listed"
     if acl is None:
         if key.startswith(pub_prefixes):
             return True, PUB_OPEN_REASON
@@ -643,11 +822,21 @@ def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES):
     exp = _parse_expires(acl.get("expires"))
     if exp is not None and now > exp:
         return False, "expired"
-    email = (user_email or "").lower()
-    if email and email == (acl.get("owner") or "").lower():
+    email = _ascii_fold(user_email or "")
+    if email.startswith("google:"):
+        return False, "not-listed"           # a Microsoft session is never a Google identity
+    owner = acl.get("owner")
+    if email and isinstance(owner, str) and email == _ascii_fold(owner):
         return True, "owner"
-    if email and email in [u.lower() for u in (acl.get("users") or []) if isinstance(u, str)]:
-        return True, "user"
+    if email:
+        for u in (acl.get("users") or []):
+            if not isinstance(u, str):
+                continue
+            folded = _ascii_fold(u)
+            if folded.startswith("google:"):
+                continue                     # Microsoft never matches a canonical Google entry
+            if email == folded:
+                return True, "user"
     acl_groups = {str(g).lower() for g in (acl.get("groups") or [])}
     if acl_groups:
         ug = {str(g).lower() for g in (user_groups or [])}
@@ -1138,21 +1327,23 @@ DENIED_REASON = "denied"
 
 
 def plugin_authz_decision(email, groups, key, acl, now, head_status, tags=None, last_modified=None,
-                          name=None):
+                          name=None, provider="microsoft"):
     """The /_gate/plugin/authz answer; see plugin_authz_decision_detail."""
     return plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags,
-                                        last_modified, name)[0]
+                                        last_modified, name, provider=provider)[0]
 
 
 def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags=None,
-                                 last_modified=None, name=None):
+                                 last_modified=None, name=None, provider="microsoft"):
     """(answer, detail): the /_gate/plugin/authz answer (docs/plugins.md §1) and the reason
     decide() gave, for the log. Built from the SAME decide() the
-    forwardAuth path uses — plugins must never re-implement the decision. `email` empty means
-    anonymous (the caller has already checked pub/ + GATE_ANONYMOUS_PUB_ENABLED). `tags` is the
-    object's tag set (ttl) and `last_modified` a unix timestamp: together they give the ILM
-    expiry when the ACL has no `expires`, so plugins can delete their data when the artifact dies.
-    `name` is the visitor's display name (display only; falls back to the email).
+    forwardAuth path uses — plugins must never re-implement the decision. `email` is the
+    authenticated canonical identity (`google:<email>` for a Google session) or empty for
+    anonymous (the caller has already checked pub/ + GATE_ANONYMOUS_PUB_ENABLED); `provider` is
+    the authenticated provider passed through to decide(). `tags` is the object's tag set (ttl)
+    and `last_modified` a unix timestamp: together they give the ILM expiry when the ACL has no
+    `expires`, so plugins can delete their data when the artifact dies.
+    `name` is the visitor's display name (display only; falls back to the identity).
 
     No existence leak: `expired` and `object-missing` (and the artifact's expiry/ttl) are told
     ONLY to a visitor who would otherwise be allowed. Anyone else gets DENIED_REASON, the same
@@ -1161,11 +1352,11 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
     artifact exists or has expired.
     """
     anonymous = not email
-    allowed, reason = decide(email, groups, key, acl, now)
+    allowed, reason = decide(email, groups, key, acl, now, provider=provider)
     detail = reason
     if not allowed and reason == "expired":
         live_acl = {k: v for k, v in acl.items() if k != "expires"}
-        would, live_reason = decide(email, groups, key, live_acl, now)
+        would, live_reason = decide(email, groups, key, live_acl, now, provider=provider)
         if not would:
             reason = live_reason
             detail = f"expired ({live_reason})"
@@ -1200,28 +1391,66 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
 
 
 _NAME_MAX = 128
+# base64url segment of a JWT (unpadded or padded); anything else is not a parseable token.
+_B64URL_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}", re.ASCII)
 
 
-def display_name_from_auth_headers(hdrs, email):
+def _id_token_claims(auth_header):
+    """The payload claims dict of the `Authorization: Bearer <id_token>` header, or None when the
+    header is missing, not a bearer token with three dot segments, or the payload is not a JSON
+    object. Only the payload is decoded (the transport is the trusted proxy's 202 answer); the
+    raw token is never logged."""
+    parts = (auth_header or "").split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1]
+    if token.count(".") != 2:
+        return None
+    _header, payload, _sig = token.split(".")
+    if not _B64URL_SEGMENT_RE.fullmatch(payload or ""):
+        return None
+    try:
+        claims = json.loads(_unb64u(payload))
+    except (ValueError, TypeError):
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def display_name_from_auth_headers(hdrs, email, provider=None):
     """Display name for plugins (docs/plugins.md §1 `user.name`), from the `name` claim of the
     id_token that oauth2-proxy returns in the Authorization header of its /auth answer
-    (--set-authorization-header=true). DISPLAY ONLY: identity and every ACL decision stay on
-    X-Auth-Request-Email. The token comes from the same trusted proxy response as the email, and
-    it is used only when it belongs to that same identity (its email / preferred_username / upn
-    equals the email); otherwise, or when there is no usable name, the email is the name."""
-    auth = hdrs.get("Authorization") or ""
-    parts = auth.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer" or parts[1].count(".") != 2:
+    (--set-authorization-header=true). DISPLAY ONLY: identity and every ACL decision stay on the
+    proxy's verified identity. With `provider` given (every production caller), the token is
+    used only when its `email` matches the session's verified email for that provider (ASCII
+    folded; for a Google session `email` is the canonical `google:<email>` identity) AND its
+    `federated_claims.connector_id` maps through the configured connector map to that provider.
+    Otherwise, or when there is no usable name, the session identity is the name. `provider`
+    None keeps the legacy email/UPN equality match for direct unit callers."""
+    claims = _id_token_claims(hdrs.get("Authorization") if hasattr(hdrs, "get") else "")
+    if claims is None:
         return email
-    try:
-        claims = json.loads(_unb64u(parts[1].split(".")[1]))
-    except (ValueError, TypeError):
-        return email
-    if not isinstance(claims, dict):
-        return email
-    owners = {str(claims.get(c) or "").lower() for c in ("email", "preferred_username", "upn")}
-    if (email or "").lower() not in owners:
-        return email
+    if provider is None:
+        owners = {_ascii_fold(str(claims.get(c) or ""))
+                  for c in ("email", "preferred_username", "upn")}
+        if _ascii_fold(email or "") not in owners:
+            return email
+    else:
+        if provider not in ("microsoft", "google"):
+            return email
+        token_email = claims.get("email")
+        if not isinstance(token_email, str):
+            return email
+        if provider == "google":
+            if canonical_google_identity(token_email) != _ascii_fold(email or ""):
+                return email
+        else:
+            addr = parse_identity_address(token_email)
+            if addr is None or addr != _ascii_fold(email or ""):
+                return email
+        fc = claims.get("federated_claims")
+        connector_id = fc.get("connector_id") if isinstance(fc, dict) else None
+        if not isinstance(connector_id, str) or DEX_CONNECTOR_PROVIDERS.get(connector_id) != provider:
+            return email
     raw = claims.get("name")
     if not isinstance(raw, str):
         return email
@@ -1238,8 +1467,69 @@ _REFUSED_IDENTITY_MARKERS = ("#ext#",)
 
 def refused_identity(email):
     """True when the gate must refuse this identity even with a valid session."""
-    e = (email or "").lower()
+    e = _ascii_fold(email or "") if isinstance(email, str) else ""
     return any(m in e for m in _REFUSED_IDENTITY_MARKERS)
+
+
+def _derive_session_identity(hdrs):
+    """(identity, provider, reason) from the trusted oauth2-proxy /auth 202 response headers.
+
+    provider is `microsoft` or `google` from the closed connector map; identity is the bare
+    ASCII-lowercased email for Microsoft and `google:<ascii-lowercased-email>` for Google.
+    reason is None on success, else one of the refusal reason codes. Fails closed on every
+    missing, unknown, mismatched, unverified or malformed value."""
+    raw_email = hdrs.get("X-Auth-Request-Email")
+    if not raw_email:
+        return None, None, "email-missing"
+    claims = _id_token_claims(hdrs.get("Authorization"))
+    if claims is None:
+        return None, None, "provider-missing"
+    fc = claims.get("federated_claims")
+    connector_id = fc.get("connector_id") if isinstance(fc, dict) else None
+    if not isinstance(connector_id, str) or not connector_id:
+        return None, None, "provider-missing"
+    provider = DEX_CONNECTOR_PROVIDERS.get(connector_id)
+    if provider not in ("microsoft", "google"):
+        return None, None, "provider-unknown"
+    token_email = claims.get("email")
+    if (not isinstance(token_email, str) or not isinstance(raw_email, str)
+            or _ascii_fold(token_email) != _ascii_fold(raw_email)):
+        return None, provider, "token-email-mismatch"
+    if not raw_email.isascii() or not token_email.isascii():
+        return None, provider, "identity-malformed"
+    if claims.get("email_verified") is not True:
+        return None, provider, "email-unverified"
+    if refused_identity(raw_email):
+        return None, provider, "identity-malformed"
+    addr = parse_identity_address(raw_email)
+    if addr is None:
+        return None, provider, "identity-malformed"
+    domains = GOOGLE_DOMAINS if provider == "google" else MICROSOFT_DOMAINS
+    if addr.rsplit("@", 1)[1] not in domains:
+        return None, provider, "domain-not-allowed"
+    if provider == "google":
+        identity = canonical_google_identity(addr)
+        if identity is None:
+            return None, provider, "identity-malformed"
+    else:
+        identity = addr
+    return identity, provider, None
+
+
+def _log_identity_refusal(reason, provider, raw_email):
+    """One log line per refused session: reason code, provider and (when verified/usable) the
+    canonical identity; never a token, cookie or secret."""
+    provider_txt = provider if provider in ("microsoft", "google") else "unknown"
+    if reason == "identity-malformed" and refused_identity(raw_email):
+        LOG.warning("identity refused (guest account) reason=%s provider=%s user=%s",
+                    reason, provider_txt, _ascii_fold(raw_email))
+        return
+    user = "-"
+    if provider in ("microsoft", "google") and isinstance(raw_email, str) and raw_email.isascii():
+        addr = parse_identity_address(raw_email)
+        if addr is not None and reason == "domain-not-allowed":
+            user = canonical_google_identity(addr) if provider == "google" else addr
+    LOG.warning("identity refused reason=%s provider=%s user=%s", reason, provider_txt, user)
 
 
 class RateLimiter:
@@ -1295,13 +1585,14 @@ class RequestStore:
         self.store, self.max_pending, self.link_ttl = store, max_pending, link_ttl
         self._owner_lock = threading.Lock()
 
-    def create(self, requester, artifact, owner, now):
+    def create(self, requester, artifact, owner, now, provider="microsoft"):
         rid = secrets.token_hex(16)
         self.store.put_json(f"req/{rid}.json", {"id": rid, "requester": requester,
                                                 "artifact": canonical_artifact_path(artifact)
                                                 or artifact,
                                                 "owner": owner, "created": now,
-                                                "status": "pending"})
+                                                "status": "pending",
+                                                "provider": provider})
         return rid
 
     @staticmethod
@@ -1675,36 +1966,41 @@ class GateHandler(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in urllib.parse.parse_qs(self._body.decode("utf-8", "replace")).items()}
 
     # -- identity ------------------------------------------------------------------
-    # Contract with oauth2-proxy . The proxy image is pinned in
-    # helm/artifacts/values.yaml (`image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6`) and the artifacts
-    # proxy runs it with --proxy-prefix=/oauth2-artifacts --upstream=static://202
-    # --set-xauthrequest=true --oidc-email-claim=preferred_username --oidc-groups-claim=groups
-    # (helm/artifacts/templates/oauth2-proxy-artifacts.yaml). The gate calls
-    # GET <OAUTH2_AUTH_URL> (= /oauth2-artifacts/auth) forwarding the visitor's Cookie (and an Authorization bearer when present), and
-    # depends on exactly this behaviour of that pinned version:
-    #   - valid session   -> HTTP 202 (the static://202 upstream) with X-Auth-Request-* response
-    #     headers: X-Auth-Request-Email (the identity: the UPN, because the email claim is
-    #     preferred_username) and X-Auth-Request-Groups (comma-separated Entra group object ids,
-    #     absent when the user has no groups / Entra sends an overage claim).
+    # Contract with oauth2-proxy and the Dex OIDC broker. The gate calls GET <OAUTH2_AUTH_URL>
+    # (= /oauth2-artifacts/auth) forwarding the visitor's Cookie (and an Authorization bearer when
+    # present), and depends on exactly this behaviour of the pinned proxy:
+    #   - valid session   -> HTTP 202 (the static://202 upstream) with X-Auth-Request-Email (the
+    #     verified email claim), X-Auth-Request-Groups (comma-separated Entra group object ids,
+    #     absent for a user with no groups / overage claim), and `Authorization: Bearer <id_token>`
+    #     (--set-authorization-header=true), the Dex-issued id_token whose claims carry the
+    #     connector (`federated_claims.connector_id`), the verified `email`/`email_verified` and
+    #     the display `name`.
     #   - no/invalid session -> HTTP 401.
     #   - any other status is unexpected -> identity backend error, fail closed (500).
-    # Identity is taken ONLY from X-Auth-Request-Email. The proxy also emits
-    # X-Auth-Request-Preferred-Username (same value today, since the email claim is
-    # preferred_username), but it is deliberately NOT accepted as a fallback: the ACLs are keyed on
-    # the email/UPN, and a second accepted header would widen the identity surface and silently
-    # change identity semantics if --oidc-email-claim is ever reconfigured. A 202 without
-    # X-Auth-Request-Email fails closed (500, logged), never a login.
-    # The proxy also runs with --set-authorization-header=true, so the 202 carries
-    # `Authorization: Bearer <id_token>`: its `name` claim becomes the DISPLAY name plugins show
-    # (display_name_from_auth_headers). It never feeds identity or an ACL decision, and the
-    # public route to the proxy's /auth endpoint is blocked (the gate reaches it in-cluster).
+    # Identity and provider come ONLY from that 202 answer (never from a visitor header, a client
+    # header or an ACL input):
+    #   - `federated_claims.connector_id` must be present and map through the closed configured
+    #     connector map (GATE_DEX_CONNECTOR_MICROSOFT / GATE_DEX_CONNECTOR_GOOGLE) to microsoft or
+    #     google; a missing or unknown connector is refused (never defaulted to Microsoft).
+    #   - the id_token `email` must be ASCII-equal to X-Auth-Request-Email, `email_verified` must
+    #     be true, the email must be ASCII, pass parse_identity_address() and carry no `#EXT#`,
+    #     and its domain must be in the provider's configured domain list.
+    #   - A 202 without X-Auth-Request-Email is a proxy contract break: fail closed with 500.
+    #   - Every other missing/mismatched/unknown/malformed value is a uniform 403 identity
+    #     refusal with a reason code in the log (provider-missing, provider-unknown,
+    #     token-email-mismatch, email-unverified, identity-malformed, domain-not-allowed).
+    # The session identity is the bare ASCII-lowercased email for Microsoft and
+    # `google:<ascii-lowercased-email>` for Google. The id_token `name` claim is only the DISPLAY
+    # name (display_name_from_auth_headers, when the token matches the identity and provider); it
+    # never feeds identity or an ACL decision.
     def _authenticate(self, timeout=10):
         """Ask oauth2-proxy about the visitor's cookie. Returns (email, groups, status).
-        status: None = authenticated, 401 = no session, 403 = a session whose identity the gate
-        refuses (refused_identity: email None, every caller answers 403), 500 = proxy
-        unreachable or unexpected answer (fail closed). Only headers from THIS response are
-        trusted; incoming X-Auth-Request-* are ignored. See the contract comment above."""
+        status: None = authenticated (email is the canonical session identity, self._provider the
+        verified provider), 401 = no session, 403 = a session the gate refuses (identity None,
+        every caller answers 403), 500 = proxy unreachable or unexpected answer (fail closed).
+        Only headers from THIS response are trusted; incoming X-Auth-Request-* are ignored."""
         self._display_name = None
+        self._provider = None
         # PUBLIC_HOST is used here on purpose: the gate talks to the proxy over the cluster
         # network and oauth2-proxy validates rd=/redirect against its own --whitelist-domain, so
         # the Host it sees must be the configured artifacts host, not whatever the visitor asked
@@ -1735,18 +2031,20 @@ class GateHandler(BaseHTTPRequestHandler):
         if status != 202:
             LOG.error("oauth2-proxy /auth answered %s (expected 202/401)", status)
             return None, [], 500
-        email = hdrs.get("X-Auth-Request-Email")
+        raw_email = hdrs.get("X-Auth-Request-Email")
         groups = [g.strip() for g in (hdrs.get("X-Auth-Request-Groups") or "").split(",") if g.strip()]
-        if not email:
+        if not raw_email:
             # fail closed: no X-Auth-Request-Email means no identity (see contract comment)
             LOG.error("oauth2-proxy /auth 202 without X-Auth-Request-Email — failing closed")
             return None, [], 500
-        if refused_identity(email):
-            LOG.warning("identity refused (guest account) user=%s", email.lower())
+        identity, provider, reason = _derive_session_identity(hdrs)
+        if reason is not None:
+            _log_identity_refusal(reason, provider, raw_email)
             return None, [], 403
         # display name for the plugin authz answer (never identity; see the helper)
-        self._display_name = display_name_from_auth_headers(hdrs, email.lower())
-        return email.lower(), groups, None
+        self._provider = provider
+        self._display_name = display_name_from_auth_headers(hdrs, identity, provider=provider)
+        return identity, groups, None
 
     def _signed_in(self):
         """True when the request carries a session (or bearer token) the proxy accepts, for an
@@ -1821,17 +2119,20 @@ class GateHandler(BaseHTTPRequestHandler):
         if status == 500:
             return "unauth_500", key, None
         self._email, self._groups = email, groups
+        provider = self._provider
         acl, err = read_acl(MINIO, key, now=int(time.time()))
         if err:
             LOG.error("acl read failed for %s: %s — denying (fail closed)", key, err)
             return "deny", key, None
-        allowed, reason = decide(email, groups, key, acl, int(time.time()))
-        LOG.info("authz user=%s key=%s allowed=%s reason=%s", email, key, allowed, reason)
+        allowed, reason = decide(email, groups, key, acl, int(time.time()), provider=provider)
+        LOG.info("authz user=%s provider=%s key=%s allowed=%s reason=%s",
+                 email, provider, key, allowed, reason)
         if allowed and MINIO.head(key) != 200:
             # allowed by policy but the object is not there (or MinIO errored): answer exactly like
             # "not allowed" so a 404 never reaches the client as MinIO's NoSuchKey XML — that XML was
             # the existence leak for pub/ objects without an ACL, where decide() allows first.
-            LOG.info("authz user=%s key=%s allowed but object not readable -> deny page", email, key)
+            LOG.info("authz user=%s provider=%s key=%s allowed but object not readable -> deny page",
+                     email, provider, key)
             return "deny", key, acl
         return ("allow" if allowed else "deny"), key, acl
 
@@ -1965,12 +2266,12 @@ class GateHandler(BaseHTTPRequestHandler):
             return self._send(500, json.dumps({"error": "identity backend error"}),
                               "application/json")
         if status == 403:
-            # refused identity (refused_identity): the uniform deny, for every key
+            # refused identity (provider/email/guest refusal): the uniform deny, for every key
             ans = {"allowed": False, "reason": DENIED_REASON,
                    "user": {"id": None, "name": None, "anonymous": False},
                    "artifact": {"key": key, "expires": None, "ttl": None}}
-            LOG.info("plugin-authz refused identity key=%s allowed=False reason=%s",
-                     key, DENIED_REASON)
+            LOG.info("plugin-authz refused identity provider=%s key=%s allowed=False reason=%s",
+                     getattr(self, "_provider", None) or "unknown", key, DENIED_REASON)
             return self._send(200, json.dumps(ans), "application/json")
         if status == 401:
             # anonymous: only pub/ keys, only while anonymous pub access is enabled at all, and
@@ -2013,13 +2314,15 @@ class GateHandler(BaseHTTPRequestHandler):
                 last_modified = parsedate_to_datetime(hdrs["Last-Modified"]).timestamp()
             except (TypeError, ValueError):
                 last_modified = None
+        provider = getattr(self, "_provider", None) or "microsoft"
         ans, detail = plugin_authz_decision_detail(
             email, groups, key, acl, int(time.time()), head_status, tags, last_modified,
-            name=getattr(self, "_display_name", None) if email else None)
+            name=getattr(self, "_display_name", None) if email else None, provider=provider)
         if malformed:
             detail = f"acl-error ({ACL_MALFORMED})"
-        LOG.info("plugin-authz user=%s key=%s allowed=%s reason=%s detail=%s",
-                 email or "-", key, ans["allowed"], ans["reason"], detail)
+        LOG.info("plugin-authz user=%s provider=%s key=%s allowed=%s reason=%s detail=%s",
+                 email or "-", provider if email else "-", key, ans["allowed"], ans["reason"],
+                 detail)
         return self._send(200, json.dumps(ans), "application/json")
 
     # -- request access --------------------------------------------------------------
@@ -2062,8 +2365,15 @@ class GateHandler(BaseHTTPRequestHandler):
         if status == 500:
             return self._send(500, self._page("Error", "<p>Identity backend error.</p>"))
         self._email, self._groups = email, groups
+        provider = self._provider
+        if provider == "google" and key.startswith("g/"):
+            # a Google session can never be listed on a g/<slug>/ artifact (no Google groups,
+            # refused before ACL matching), so there is nothing to request there.
+            LOG.warning("request-access refused user=%s provider=%s artifact=%s "
+                        "reason=google-denied:group-artifact", email, provider, path)
+            return self._send(403, self._refused_page())
         if not check_csrf(form.get("csrf", ""), _KEY, email, path, int(time.time())):
-            LOG.warning("csrf rejected user=%s artifact=%s", email, path)
+            LOG.warning("csrf rejected user=%s provider=%s artifact=%s", email, provider, path)
             return self._send(403, self._page("Bad request",
                                               "<p>Stale form. Go back, reload the page and try again.</p>"))
         # The limits count the artifact by its decoded key (canonical_artifact_path), whatever
@@ -2072,14 +2382,15 @@ class GateHandler(BaseHTTPRequestHandler):
         now = int(time.time())
         canon = canonical_artifact_path(path)
         if not RATE_LIMITER.allow(email, path, now):
-            LOG.warning("rate limit user=%s artifact=%s (no notification sent)", email, canon)
+            LOG.warning("rate limit user=%s provider=%s artifact=%s (no notification sent)",
+                        email, provider, canon)
             return self._send(429, self._page("Too many requests",
                                               "<p>You already asked for this artifact recently. "
                                               "Please wait before asking again.</p>"))
         if not REQUESTER_LIMITER.allow(email, None, now):
-            LOG.warning("rate limit user=%s: %d access requests in %d s across artifacts "
-                        "(no notification sent)", email, REQUESTER_LIMITER.max_n,
-                        REQUESTER_LIMITER.window)
+            LOG.warning("rate limit user=%s provider=%s: %d access requests in %d s across "
+                        "artifacts (no notification sent)", email, provider,
+                        REQUESTER_LIMITER.max_n, REQUESTER_LIMITER.window)
             return self._send(429, self._page("Too many requests",
                                               "<p>You have sent many access requests recently. "
                                               "Please wait before asking again.</p>"))
@@ -2094,7 +2405,7 @@ class GateHandler(BaseHTTPRequestHandler):
             # would be an existence leak), but ops must be able to tell this case apart in logs.
             LOG.error("request-access acl-error key=%s err=%s", key, err)
         if exists and owner:
-            rid = REQUESTS.create(email, path, owner, now)
+            rid = REQUESTS.create(email, path, owner, now, provider=provider)
             # Per-owner cap: an owner is sent at most REQUESTS.max_pending open requests at a
             # time; above it the request is still recorded (and logged) but nothing is sent.
             try:
@@ -2103,8 +2414,9 @@ class GateHandler(BaseHTTPRequestHandler):
             except ConnectionError as e:
                 admitted, held = False, f"the owner's open requests could not be written: {e}"
             if not admitted:
-                LOG.warning("request-access id=%s requester=%s artifact=%s owner=%s held: %s "
-                            "(recorded, no notification sent)", rid, email, canon, owner, held)
+                LOG.warning("request-access id=%s requester=%s provider=%s artifact=%s owner=%s "
+                            "held: %s (recorded, no notification sent)",
+                            rid, email, provider, canon, owner, held)
                 return self._request_sent()
             approve = f"https://{PUBLIC_HOST}/_gate/approve?token=" + \
                 urllib.parse.quote(make_action_token(rid, "approve", _KEY, now))
@@ -2123,11 +2435,11 @@ class GateHandler(BaseHTTPRequestHandler):
                     REQUESTS.release_owner_slot(owner, rid, now)
                 except ConnectionError as e:
                     LOG.error("request-access id=%s: owner's open requests not updated: %s", rid, e)
-            LOG.info("request-access id=%s requester=%s artifact=%s owner=%s notify_ok=%s detail=%s",
-                     rid, email, canon, owner, ok, detail)
+            LOG.info("request-access id=%s requester=%s provider=%s artifact=%s owner=%s "
+                     "notify_ok=%s detail=%s", rid, email, provider, canon, owner, ok, detail)
         else:
-            LOG.info("request-access ignored (missing artifact or owner) requester=%s artifact=%s",
-                     email, canon)
+            LOG.info("request-access ignored (missing artifact or owner) requester=%s provider=%s "
+                     "artifact=%s", email, provider, canon)
         return self._request_sent()
 
     def _request_sent(self):
@@ -2168,8 +2480,11 @@ class GateHandler(BaseHTTPRequestHandler):
         if status == 500:
             return self._send(500, self._page("Error", "<p>Identity backend error.</p>"))
         self._email = email
-        if email != (rec.get("owner") or "").lower():
-            LOG.warning("action %s by non-owner viewer=%s owner=%s", action, email, rec.get("owner"))
+        provider = self._provider
+        owner_identity = _ascii_fold(rec.get("owner") or "") if isinstance(rec.get("owner"), str) else ""
+        if provider != "microsoft" or not email or email != owner_identity:
+            LOG.warning("action %s by non-owner viewer=%s provider=%s owner=%s",
+                        action, email, provider, rec.get("owner"))
             return self._send(403, self._page("Not the owner",
                                               "<p>Only the artifact owner listed in the ACL can act "
                                               "on this request.</p>"))
@@ -2200,7 +2515,9 @@ class GateHandler(BaseHTTPRequestHandler):
         note = ""
         if action == "approve":
             try:
-                ok, note = grant_access(MINIO, rec["artifact"], rec["requester"])
+                requester_provider = rec.get("provider", "microsoft")
+                ok, note = grant_access(MINIO, rec["artifact"], rec["requester"],
+                                        provider=requester_provider)
             except Exception as e:  # noqa: BLE001 - defensive
                 # Any failure grant_access does not report itself is still a failed grant: the
                 # same answer as below, never a dropped connection. The log gets the class
@@ -2296,8 +2613,10 @@ class GateHandler(BaseHTTPRequestHandler):
         else:
             done = (f"<p>{requester} was notified.</p>" if ok else
                     f"<p>The request is denied. {requester} could not be notified.</p>")
-        LOG.info("action=%s id=%s by=%s requester=%s artifact=%s acl_note=%s notify_ok=%s detail=%s",
-                 action, rec["id"], email, rec["requester"], rec["artifact"], note, ok, detail)
+        LOG.info("action=%s id=%s by=%s provider=%s requester=%s requester_provider=%s "
+                 "artifact=%s acl_note=%s notify_ok=%s detail=%s",
+                 action, rec["id"], email, provider, rec["requester"],
+                 rec.get("provider", "microsoft"), rec["artifact"], note, ok, detail)
         return self._send(200, self._page(
             "Request approved" if action == "approve" else "Request denied", done))
 
@@ -2565,10 +2884,22 @@ def _confirm_unknown_write(minio, acl_key, requester, failure, cause):
     if err is not None:
         return False, f"{failure}; the confirming read failed too: {err}"
     users = acl.get("users")
-    if isinstance(users, list) and requester.lower() in [u.lower() for u in users
-                                                         if isinstance(u, str)]:
+    if isinstance(users, list) and _ascii_fold(requester) in [_ascii_fold(u) for u in users
+                                                             if isinstance(u, str)]:
         return True, f"added (confirmed by a re-read after {cause})"
     return False, f"{failure}; not listed on a re-read"
+
+
+def _canonical_grant_requester(requester, provider):
+    """The entry to store in the ACL `users` list: a `google:...` requester (or any requester of
+    a Google session) becomes the canonical `google:<ascii-lowercased-email>`; a Microsoft UPN
+    is stored as given (existing behaviour); malformed or `#EXT#` identities are refused."""
+    if not isinstance(requester, str) or not requester or refused_identity(requester):
+        return None
+    if provider == "google" or requester.startswith("google:"):
+        addr = requester[len("google:"):] if requester.startswith("google:") else requester
+        return canonical_google_identity(addr)
+    return requester
 
 
 # grant_access's note when the ACL has expired: nobody can open the artifact, so nothing is
@@ -2576,8 +2907,13 @@ def _confirm_unknown_write(minio, acl_key, requester, failure, cause):
 GRANT_EXPIRED = "artifact expired"
 
 
-def grant_access(minio, artifact_path, requester, now=None):
+def grant_access(minio, artifact_path, requester, now=None, provider="microsoft"):
     """Add `requester` to the ACL users of `artifact_path`. (ok, note).
+
+    `requester` is the authenticated canonical identity (`google:<email>` for a Google session);
+    with provider `google` (or any `google:` entry) it is stored in the canonical
+    `google:<ascii-lowercased-email>` form, never a bare address, and only in `users` (never
+    `owner`). A Microsoft UPN is stored as given.
 
     Writes only the ACL that governs the path (acl_key_for: the artifact root for u/ and g/,
     whatever the file's depth) and only when it already exists: an approval never creates an
@@ -2608,6 +2944,9 @@ def grant_access(minio, artifact_path, requester, now=None):
     acl_key = acl_key_for(key)
     if acl_key is None:
         return False, "no artifact root"
+    stored_requester = _canonical_grant_requester(requester, provider)
+    if stored_requester is None:
+        return False, "bad requester identity"
     added = "added"
     with _grant_lock(acl_key):
         for _attempt in range(GRANT_ATTEMPTS):
@@ -2620,18 +2959,19 @@ def grant_access(minio, artifact_path, requester, now=None):
             users = acl.get("users") or []
             if not isinstance(users, list):
                 return False, "acl unreadable: users is not a list"
-            if requester.lower() in [u.lower() for u in users if isinstance(u, str)]:
+            if _ascii_fold(stored_requester) in [_ascii_fold(u) for u in users
+                                                 if isinstance(u, str)]:
                 return True, "already listed"
             tags, terr = minio.get_tags_checked(acl_key)
             if terr:
                 return False, f"acl tags unreadable: {terr}"
-            acl["users"] = users + [requester]
+            acl["users"] = users + [stored_requester]
             try:
                 status = minio.put(acl_key, json.dumps(acl, indent=2).encode(), "application/json",
                                    if_match=etag,
                                    tagging=urllib.parse.urlencode(sorted(tags.items())) or None)
             except ConnectionError as e:
-                ok, note = _confirm_unknown_write(minio, acl_key, requester, f"put failed: {e}",
+                ok, note = _confirm_unknown_write(minio, acl_key, stored_requester, f"put failed: {e}",
                                                   "a lost reply")
                 if not ok:
                     return False, note
@@ -2639,7 +2979,7 @@ def grant_access(minio, artifact_path, requester, now=None):
                 break
             if 500 <= status <= 599:
                 # a server error: the store may have applied the write before failing
-                ok, note = _confirm_unknown_write(minio, acl_key, requester, f"put HTTP {status}",
+                ok, note = _confirm_unknown_write(minio, acl_key, stored_requester, f"put HTTP {status}",
                                                   f"HTTP {status}")
                 if not ok:
                     return False, note
