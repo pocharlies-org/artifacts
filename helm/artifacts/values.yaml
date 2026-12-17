@@ -1,25 +1,31 @@
 # artifacts Helm chart — EXAMPLE values. Replace every placeholder with your own.
 # Nothing in this file points at a real deployment.
 
-# ---- login (oauth2-proxy) --------------------------------------------------------------
-# Digest-pinned image; any OIDC provider works (the example issuer below is Entra).
+# ---- login (oauth2-proxy in front of the Dex broker) -----------------------------------
+# Digest-pinned image of the login proxy; the OIDC issuer is always the Dex broker rendered
+# by this chart at https://<artifactsHost>/dex (the old oidcIssuer value is removed and
+# refused).
 image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
-# OIDC issuer. Example: a single-tenant Entra app with a placeholder tenant id.
-oidcIssuer: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
 # Keys client-id, client-secret, cookie-secret. Create out of band; never in git.
 secretName: oauth2-proxy-artifacts
 cookieExpire: 8h
 cookieCsrfExpire: 1h        # login -> callback window (CSRF cookie)
 oidcPrompt: select_account  # show the account picker; avoids silent 403 on shared browsers
 
+# Domains allowed to obtain a Google identity through the Dex Google connector. [] (default)
+# disables the Google connector and every Google identity. Each entry is a lowercase exact
+# domain (^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$), no wildcard,
+# duplicates removed; the same list feeds Dex hostedDomains, the oauth2-proxy --email-domain
+# union and the gate's GATE_GOOGLE_DOMAINS.
+googleDomains: []
+
 oauth2Proxy:
-  # Who may sign in at all (oauth2-proxy --email-domain). Empty (default): the chart renders
-  # --email-domain=*, so every account the issuer accepts gets a session and the artifact ACLs
-  # decide what it reads. List your organisation's verified domains to refuse every other
-  # account at login, e.g. [example.com, example.org]: one --email-domain per entry and never
-  # `*` (oauth2-proxy also reads `.example.com` and `*.example.com` as "any subdomain"). An
-  # entry `*` is refused (leave the list empty for that).
-  emailDomains: []
+  # Who may sign in at all (oauth2-proxy --email-domain): the deduplicated union of this list
+  # and googleDomains. At least one domain must come from the two lists (the chart refuses an
+  # empty union, and --email-domain=* is never rendered). One --email-domain per entry
+  # (oauth2-proxy also reads `.example.com` and `*.example.com` as "any subdomain"); `*` is
+  # refused. Example: [example.com, example.org].
+  emailDomains: [example.com]
   # Reverse proxies allowed to set X-Forwarded-* and the client-IP header (one
   # --trusted-proxy-ip per IP or CIDR, e.g. your ingress controller's pod CIDR). The flag
   # exists from oauth2-proxy v7.15.2 (v7.15.5 or newer recommended; the example image above
@@ -36,6 +42,54 @@ oauth2Proxy:
   resources:
     requests: {cpu: 25m, memory: 64Mi}
     limits: {cpu: 200m, memory: 128Mi}
+
+# ---- Dex login broker ------------------------------------------------------------------
+# oauth2-proxy signs visitors in through Dex, which brokers the Microsoft connector and,
+# when googleDomains is non-empty, one Google connector. Every value below is an EXAMPLE
+# placeholder: replace the image digest, connector ids/client ids, tenant, static client id
+# and secret store/item names with your own. No secret value belongs here: the three
+# secrets come from the ExternalSecret dex-secrets (read from your secret store), and the
+# chart refuses to render without the required values below.
+dex:
+  # Required, digest-pinned image (<repository>@sha256:<64 lowercase hex>). A tag-only or
+  # floating reference is refused.
+  image: dexidp/dex:v2.41.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # The one static client that may ask Dex for a login (oauth2-proxy). Its secret is read
+  # from dex.secrets.staticClientSecretItem.
+  staticClientID: artifacts-proxy-example
+  secretStore:
+    # ClusterSecretStore (default) or SecretStore; name is required.
+    kind: ClusterSecretStore
+    name: secret-store-example
+  secrets:
+    # Secret store item names only (never the values). The Google item is required only
+    # when googleDomains is non-empty.
+    microsoftClientSecretItem: dex-microsoft-client-secret
+    googleClientSecretItem: dex-google-client-secret
+    staticClientSecretItem: dex-oauth2-proxy-client-secret
+  connectors:
+    microsoft:
+      # Connector id ^[a-z0-9][a-z0-9-]{0,31}$; the gate maps it through
+      # GATE_DEX_CONNECTOR_MICROSOFT. Distinct from the Google connector id.
+      id: microsoft
+      name: Microsoft
+      # Required single-tenant directory GUID; common, organizations and consumers are
+      # refused and groupNameFormat is always `id`.
+      tenant: 00000000-0000-4000-8000-000000000001
+      clientID: 00000000-0000-4000-8000-000000000002
+    google:
+      # Required (id, name, clientID) only when googleDomains is non-empty; hostedDomains
+      # is googleDomains.
+      id: google
+      name: Google
+      clientID: 00000000-0000-4000-8000-000000000003
+  # Explicit non-root uid/gid of the pinned Dex image (from its image config), whole
+  # numbers > 0.
+  runAsUser: 1001
+  runAsGroup: 1001
+  resources:
+    requests: {cpu: 25m, memory: 64Mi, ephemeral-storage: 16Mi}
+    limits: {cpu: 200m, memory: 128Mi, ephemeral-storage: 64Mi}
 
 # ---- the artifacts host ---------------------------------------------------------------
 # Lowercase DNS names only (letters, digits, inner '-', labels joined by '.'; no port, no

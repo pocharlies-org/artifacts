@@ -42,15 +42,17 @@ OPTIONS = {
 EXPECTED = {
     ("Deployment", "artifact-gate"), ("Service", "artifact-gate"),
     ("Deployment", "oauth2-proxy-artifacts"), ("Service", "oauth2-proxy-artifacts"),
+    ("Deployment", "dex"), ("Service", "dex"), ("ExternalSecret", "dex-secrets"),
     ("Middleware", "gate-auth"), ("Middleware", "artifacts-errors"),
     ("Middleware", "artifacts-csp"), ("Middleware", "artifacts-strip-to-minio"),
     ("Middleware", "gate-pub-auth"),
-    ("IngressRoute", "artifacts-routes"), ("IngressRoute", "artifacts-plugin-canvas"),
+    ("IngressRoute", "artifacts-routes"), ("IngressRoute", "dex-internal-routes"),
+    ("IngressRoute", "artifacts-plugin-canvas"),
     ("Job", "artifacts-bootstrap"),
 }
 # where each kind lands with the example values (namespaces.sso: sso, minio.namespace: minio)
-PLACEMENT = {"Deployment": "sso", "Service": "sso", "Middleware": "sso",
-             "IngressRoute": "minio", "Job": "minio"}
+PLACEMENT = {"Deployment": "sso", "Service": "sso", "ExternalSecret": "sso",
+             "Middleware": "sso", "IngressRoute": "minio", "Job": "minio"}
 VALUE_OF = {"sso": "namespaces.sso", "minio": "minio.namespace"}
 REF_RE = re.compile(r"\bnamespace:\s*([^\s,}]+)")
 SVC_RE = re.compile(r"\b([a-z0-9-]+)\.([a-z0-9-]+)\.svc\.cluster\.local\b")

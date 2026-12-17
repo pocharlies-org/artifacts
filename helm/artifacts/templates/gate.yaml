@@ -24,6 +24,42 @@
          <sso>/artifact-gate-slack  bot-token: optional; without it the gate logs notifications
                                     instead of sending DMs. */ -}}
 {{- $sso := .Values.namespaces.sso }}
+{{- /* Per-provider identity checks (gate/gate.py): the Microsoft domain list comes from
+       oauth2Proxy.emailDomains, the Google list from googleDomains (empty disables Google),
+       and the closed Dex connector-id map from dex.connectors.*.id (the Google id only when
+       Google is enabled). */ -}}
+{{- $opRaw := .Values.oauth2Proxy | default dict }}
+{{- $gateMicrosoftDomains := list }}
+{{- if and (kindIs "map" $opRaw) (kindIs "slice" ($opRaw.emailDomains | default list)) }}
+{{- $gateMicrosoftDomains = $opRaw.emailDomains | default list }}
+{{- end }}
+{{- $googleRaw := .Values.googleDomains | default list }}
+{{- $gateGoogleDomains := list }}
+{{- if kindIs "slice" $googleRaw }}
+{{- $gateGoogleDomains = $googleRaw | uniq }}
+{{- end }}
+{{- $dexRaw := .Values.dex | default dict }}
+{{- $dexValues := dict }}
+{{- if kindIs "map" $dexRaw }}
+{{- $dexValues = $dexRaw }}
+{{- end }}
+{{- $dexConnectors := dict }}
+{{- $connsRaw := $dexValues.connectors | default dict }}
+{{- if kindIs "map" $connsRaw }}
+{{- $dexConnectors = $connsRaw }}
+{{- end }}
+{{- $dexMicrosoft := dict }}
+{{- $msRaw := $dexConnectors.microsoft | default dict }}
+{{- if kindIs "map" $msRaw }}
+{{- $dexMicrosoft = $msRaw }}
+{{- end }}
+{{- $dexGoogle := dict }}
+{{- $gRaw := $dexConnectors.google | default dict }}
+{{- if kindIs "map" $gRaw }}
+{{- $dexGoogle = $gRaw }}
+{{- end }}
+{{- $dexMicrosoftID := $dexMicrosoft.id | default "" }}
+{{- $dexGoogleID := $dexGoogle.id | default "" }}
 {{- $baked := .Values.gate.bakedImage | default false }}
 {{- if not (kindIs "bool" $baked) }}
 {{- fail (printf "gate.bakedImage must be a boolean (true or false), got %v" $baked) }}
@@ -134,6 +170,18 @@ spec:
               value: http://oauth2-proxy-artifacts.{{ $sso }}.svc.cluster.local:4180/oauth2-artifacts/auth
             - name: PUBLIC_HOST
               value: {{ .Values.artifactsHost }}
+            # identity and provider come only from the trusted proxy /auth 202 answer; the
+            # closed connector map and the per-provider domain lists are configuration
+            - name: GATE_MICROSOFT_DOMAINS
+              value: {{ join "," $gateMicrosoftDomains | quote }}
+            - name: GATE_GOOGLE_DOMAINS
+              value: {{ join "," $gateGoogleDomains | quote }}
+            - name: GATE_DEX_CONNECTOR_MICROSOFT
+              value: {{ $dexMicrosoftID | quote }}
+            {{- if $gateGoogleDomains }}
+            - name: GATE_DEX_CONNECTOR_GOOGLE
+              value: {{ $dexGoogleID | quote }}
+            {{- end }}
             - name: GATE_ANONYMOUS_PUB_ENABLED
               value: {{ .Values.artifactsGate.anonymousPubEnabled | quote }}
             - name: HMAC_KEY_FILE

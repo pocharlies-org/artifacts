@@ -28,6 +28,13 @@ check() { # <desc> <expected> <actual>
   if [[ "$3" == "$2" ]]; then echo "PASS: $1 ($3)"; else echo "FAIL: $1 (expected $2, got $3)"; fail=1; fi
 }
 
+# id_token from the compose test flow: through the broker Dex chooser and connector
+# (microsoft or google) and the upstream test IdP, see tests/oauth2_probe.py token.
+get_token() { # <connector> <user> <password>
+  python3 -I ../../tests/oauth2_probe.py token "$1" "$2" "$3" \
+    artifacts-dev artifacts-dev-secret-not-a-real-secret http://127.0.0.1:8080/oauth2/callback
+}
+
 # ---- wait for the stack ---------------------------------------------------------------
 # The gate's health check is not routed through Caddy (rule 4 keeps /_gate/healthz,
 # /_gate/auth and /_gate/plugin/ off the public route), so: the gate answers its own healthz
@@ -186,16 +193,15 @@ ARTIFACTS_ACCESS_KEY=artifact-publisher ARTIFACTS_SECRET_KEY=artifact-publisher-
 GATED_URL="$BASE/artifacts/u/$RUN2/index.html"
 check "gated read redirects to login" 302 "$(curl -s -o /dev/null -w '%{http_code}' "$GATED_URL")"
 
-# ---- gated read: 200 with a Dex id_token as Bearer --------------------------------------
-TOKEN=$(curl -sf -X POST http://127.0.0.1:5556/dex/token \
-  -d 'grant_type=password&username=test@example.com&password=test-password&client_id=artifacts-dev&client_secret=artifacts-dev-secret-not-a-real-secret&scope=openid email profile' \
-  | python3 -c 'import json,sys;print(json.load(sys.stdin)["id_token"])')
-# the second and third static Dex users exist (plugins test sharing and refusals with them)
+# ---- gated read: 200 with a broker Dex id_token as Bearer ------------------------------
+# the id_token is obtained through the test flow (chooser -> connector -> upstream test IdP),
+# not a password grant (the broker Dex has no password DB/local connector)
+TOKEN=$(get_token microsoft test@example.com test-password)
+check "microsoft connector: test user id_token obtained" yes "$([[ -n "$TOKEN" ]] && echo yes || echo no)"
+# the second and third static upstream users exist (plugins test sharing and refusals with them)
 for n in 2 3; do
-  tok=$(curl -sf -X POST http://127.0.0.1:5556/dex/token \
-    -d "grant_type=password&username=test$n@example.com&password=test$n-password&client_id=artifacts-dev&client_secret=artifacts-dev-secret-not-a-real-secret&scope=openid email profile" \
-    | python3 -c 'import json,sys;print(json.load(sys.stdin)["id_token"])' 2>/dev/null)
-  check "Dex user test$n logs in" yes "$([[ -n "$tok" ]] && echo yes || echo no)"
+  tok=$(get_token microsoft "test$n@example.com" "test$n-password")
+  check "Dex upstream user test$n logs in (microsoft connector)" yes "$([[ -n "$tok" ]] && echo yes || echo no)"
   # signed in, but not on the ACL of a test@example.com artifact: the deny page, never the object
   check "test$n is denied test@example.com's artifact" 403 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "$GATED_URL")"
 done
@@ -266,14 +272,44 @@ print(u["id"], "|", u["name"])'
 check "plugin authz: display name from the name claim" "test@example.com | Test One" \
   "$(authz_user "/artifacts/u/$RUN2/index.html" "$TOKEN")"
 
+# ---- Dex broker chooser and both configured test connectors -----------------------------
+# An artifact whose ACL lists both the bare Entra entry and the canonical Google identity:
+# a session created through either configured connector is accepted by the gate.
+RUN_BROKER="e2e-broker-$(date +%s)"
+BROKER_URL="$BASE/artifacts/u/$RUN_BROKER/index.html"
+echo 'broker e2e' | mc_admin "mc pipe local/artifacts/u/$RUN_BROKER/index.html >/dev/null" \
+  && echo '{"owner":"test@example.com","users":["test@example.com","google:test@example.com"]}' \
+     | mc_admin "mc pipe local/artifacts/u/$RUN_BROKER/.acl.json >/dev/null" \
+  || { echo "FAIL: could not seed Dex broker artifact"; fail=1; }
+chooser_out=$(python3 -I ../../tests/oauth2_probe.py chooser "$BROKER_URL")
+chooser_rc=$?
+echo "$chooser_out"
+[[ $chooser_rc -eq 0 ]] || { echo "FAIL: Dex chooser flow (exit $chooser_rc)"; fail=1; }
+# sessions created through either configured test connector are accepted
+for conn in microsoft google; do
+  conn_login_out=$(python3 -I ../../tests/oauth2_probe.py login "$conn" test@example.com test-password "$BROKER_URL" "broker e2e")
+  conn_login_rc=$?
+  echo "$conn_login_out" | sed "s/^/  $conn| /"
+  [[ $conn_login_rc -eq 0 ]] || { echo "FAIL: browser login through the $conn connector (exit $conn_login_rc)"; fail=1; }
+done
+# the Google connector yields the canonical Google identity, which never matches a bare entry
+TOKEN_GOOGLE=$(get_token google test@example.com test-password)
+check "google connector: id_token obtained through the google connector" yes "$([[ -n "$TOKEN_GOOGLE" ]] && echo yes || echo no)"
+check "Google session accepted on artifact listing canonical Google identity" 200 \
+  "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN_GOOGLE" "$BROKER_URL")"
+check "Microsoft session accepted on the same artifact" 200 \
+  "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$BROKER_URL")"
+check "Google session does not match a bare Entra entry" 403 \
+  "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN_GOOGLE" "$GATED_URL")"
+check "plugin authz: Google user id is the canonical identity" "google:test@example.com | Test One" \
+  "$(authz_user "/artifacts/u/$RUN_BROKER/index.html" "$TOKEN_GOOGLE")"
+
 # ---- the ACL lives at the artifact root ------------------------------------------------
 # A file in a subfolder answers to u/<run>/.acl.json; a stray .acl.json below the root (here
 # in the file's own folder, listing test2 only) is never read or served; a key with no
 # artifact root is denied whatever ACL objects exist; _mcp/ is never served. Seeded through
 # the admin path (the CLI publishes flat runs), before any read, so no cached answer helps.
-TOKEN2=$(curl -sf -X POST http://127.0.0.1:5556/dex/token \
-  -d 'grant_type=password&username=test2@example.com&password=test2-password&client_id=artifacts-dev&client_secret=artifacts-dev-secret-not-a-real-secret&scope=openid email profile' \
-  | python3 -c 'import json,sys;print(json.load(sys.stdin)["id_token"])')
+TOKEN2=$(get_token microsoft test2@example.com test2-password)
 echo 'body{}' | mc_admin "mc pipe local/artifacts/u/$RUN2/assets/css/app.css >/dev/null" \
   || { echo "FAIL: could not seed a nested object"; fail=1; }
 echo '{"owner":"test2@example.com","users":["test2@example.com"]}' \
@@ -306,7 +342,7 @@ echo "$probe_out"
 [[ $probe_rc -eq 0 ]] || { echo "FAIL: oauth2 raw probe (exit $probe_rc)"; fail=1; }
 # browser login end to end (no Bearer): gated read -> sign_in -> Dex login -> approval ->
 # callback (session cookie) -> the same gated read answers 200 with the artifact
-login_out=$(python3 -I ../../tests/oauth2_probe.py login test@example.com test-password "$GATED_URL" "Run $RUN2")
+login_out=$(python3 -I ../../tests/oauth2_probe.py login microsoft test@example.com test-password "$GATED_URL" "Run $RUN2")
 login_rc=$?
 echo "$login_out"
 [[ $login_rc -eq 0 ]] || { echo "FAIL: browser login flow (exit $login_rc)"; fail=1; }
@@ -441,7 +477,7 @@ check "approval flow: test2 denied before" 403 "$(curl -s -o /dev/null -w '%{htt
 csrf=$(printf '%s' "$deny_page" | python3 -c 'import html,re,sys; m=re.search(r"name=csrf value=\"([^\"]+)\"", sys.stdin.read()); print(html.unescape(m.group(1)) if m else "")')
 check "approval flow: request-access recorded" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN2" \
   --data-urlencode "csrf=$csrf" --data-urlencode "artifact=$GRANT_PATH" "$BASE/_gate/request")"
-rid=$(docker compose logs gate 2>/dev/null | grep -o "request-access id=[0-9a-f]* requester=test2@example.com artifact=$GRANT_PATH" | tail -1 | sed 's/^request-access id=\([0-9a-f]*\) .*/\1/')
+rid=$(docker compose logs gate 2>/dev/null | grep -o "request-access id=[0-9a-f]* requester=test2@example.com provider=[a-z]* artifact=$GRANT_PATH" | tail -1 | sed 's/^request-access id=\([0-9a-f]*\) .*/\1/')
 check "approval flow: request id from the gate log" yes "$([[ -n "$rid" ]] && echo yes || echo no)"
 approve_token=$(docker compose exec -T -e RID="$rid" gate python3 - <<'PY'
 import importlib.util, os, time
@@ -482,9 +518,9 @@ for name in index.html %69ndex.html i%6edex.html %69%6E%64ex.html index%2ehtml %
 done
 check "request caps: six spellings of one file, five taken, the sixth refused" " 200 200 200 200 200 429" "$codes"
 check "request caps: every request recorded under the decoded name" 5 \
-  "$(docker compose logs gate 2>/dev/null | grep -c "request-access id=[0-9a-f]* requester=test2@example.com artifact=/artifacts/u/$RUN4/index.html owner=")"
+  "$(docker compose logs gate 2>/dev/null | grep -c "request-access id=[0-9a-f]* requester=test2@example.com provider=[a-z]* artifact=/artifacts/u/$RUN4/index.html owner=")"
 check "request caps: no record under an encoded spelling" 0 \
-  "$(docker compose logs gate 2>/dev/null | grep -c "request-access id=[0-9a-f]* requester=test2@example.com artifact=/artifacts/u/$RUN4/[^ ]*%")"
+  "$(docker compose logs gate 2>/dev/null | grep -c "request-access id=[0-9a-f]* requester=test2@example.com provider=[a-z]* artifact=/artifacts/u/$RUN4/[^ ]*%")"
 
 # ---- bootstrap-job regression: two-arg `mc admin user add` against real MinIO -----------
 # (helm/artifacts/templates/bootstrap-job.yaml uses the same command shape; the one-arg
@@ -544,5 +580,5 @@ check "plugin authz: anonymous pub/ carries ttl + expiry" "True pub: anonymous (
   && echo "PASS: MCP printed the plugin link" || { echo "FAIL: MCP plugin link wrong: $MCP_URL"; fail=1; }
 
 echo
-[[ $fail -eq 0 ]] && echo "E2E: ALL CHECKS PASSED" || echo "E2E: FAILURES (see above)"
+[[ $fail -eq 0 ]] && echo "E2E: ALL CHECKS PASSED (0 FAIL)" || echo "E2E: FAILURES (see above)"
 exit $fail

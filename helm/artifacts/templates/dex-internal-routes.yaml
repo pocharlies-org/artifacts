@@ -1,0 +1,30 @@
+{{- /* Internal-only Dex operational endpoints: OIDC discovery, keys, token and userinfo.
+       oauth2-proxy reaches the Dex issuer (https://<artifactsHost>/dex) through these paths
+       on the internal face; the public face render (render-core.sh keep list: artifacts-routes
+       and plugins-routes only) drops this template, so they are 404 publicly. No method
+       restriction: /dex/token is a POST. */ -}}
+{{- $m := .Values.minio }}
+{{- $sso := .Values.namespaces.sso }}
+{{- $hostMatch := include "artifacts.hostMatch" . }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: dex-internal-routes
+  namespace: {{ $m.namespace }}
+  labels:
+    app.kubernetes.io/part-of: artifacts
+  {{- with include "artifacts.ingressRouteAnnotations" $ }}{{ . | nindent 2 }}{{- end }}
+spec:
+  entryPoints: [websecure]
+  tls:
+    secretName: {{ $m.gateTlsSecret }}
+  routes:
+    # Dex operational endpoints for the in-cluster oauth2-proxy (discovery/keys/token/userinfo).
+    # Never public: no browser rule in artifacts-routes matches them.
+    - kind: Rule
+      priority: 350
+      match: >-
+        {{ $hostMatch }} && (Path(`/dex/.well-known/openid-configuration`) || Path(`/dex/keys`) || Path(`/dex/token`) || Path(`/dex/userinfo`))
+      services:
+        - {name: dex, namespace: {{ $sso }}, port: 5556}

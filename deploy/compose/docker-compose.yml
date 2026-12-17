@@ -53,14 +53,37 @@ services:
       - ./bootstrap.sh:/bootstrap/bootstrap.sh:ro
     restart: "no"
 
+  # Test upstream IdP: a second Dex (same pinned image, local password DB + three example
+  # users) used as the upstream of the broker's microsoft and google connectors. It owns the
+  # shared network namespace (published ports 5557 for its own issuer, 5556 for the broker
+  # Dex listener in the same namespace) so both issuers are loopback-reachable from the host
+  # browser and from the containers sharing the namespace. No host.docker.internal.
+  dex-idp:
+    image: dexidp/dex:v2.41.1
+    command: ["dex", "serve", "/dex/config.yaml"]
+    ports:
+      - "127.0.0.1:5557:5557"   # upstream test IdP issuer http://127.0.0.1:5557/dex
+      - "127.0.0.1:5556:5556"   # broker Dex issuer http://127.0.0.1:5556/dex (shared namespace)
+    volumes:
+      - ./config/dex-idp-config.yaml:/dex/config.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5557/dex/.well-known/openid-configuration >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+      default:
+        # oauth2-proxy and the broker Dex share this network namespace: give it the
+        # oauth2-proxy service alias so the gate and Caddy keep calling oauth2-proxy:4180,
+        # and keep dex-idp:5556/5557 reachable from Caddy for the /dex browser allow-list.
+        aliases: [oauth2-proxy]
+
+  # Dex login broker (production path): no password DB, no local connector, one static client
+  # for oauth2-proxy, connectors with ids microsoft and google (Dex chooser offers both).
   dex:
     image: dexidp/dex:v2.41.1
     command: ["dex", "serve", "/dex/config.yaml"]
-    # issuer http://127.0.0.1:5556/dex is set in config/dex-config.yaml. No
-    # host.docker.internal: that name does not resolve on a Linux host, and the
-    # loopback-only published port is not reachable through the Docker gateway.
-    ports:
-      - "127.0.0.1:5556:5556"
+    network_mode: "service:dex-idp"
     volumes:
       - ./config/dex-config.yaml:/dex/config.yaml:ro
     healthcheck:
@@ -68,26 +91,22 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-    networks:
-      default:
-        # oauth2-proxy lives in this network namespace: give it its service name on the
-        # compose network so the gate and Caddy keep calling oauth2-proxy:4180.
-        aliases: [oauth2-proxy]
+    # its oidc connectors do discovery at startup: wait until the upstream test IdP answers
+    depends_on: {dex-idp: {condition: service_healthy}}
 
   oauth2-proxy:
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048  # same image as the chart
-    # share Dex's network namespace: the issuer 127.0.0.1:5556 is Dex from here as well
-    network_mode: "service:dex"
+    # share the network namespace: the broker issuer 127.0.0.1:5556 is Dex from here as well
+    network_mode: "service:dex-idp"
     command:
       - --provider=oidc
       - --oidc-issuer-url=http://127.0.0.1:5556/dex
-      - --email-domain=*
-      # Dex's preferred_username is the username ("Test One"); the e-mail the ACLs are
-      # keyed on is the `email` claim. (The Helm chart uses preferred_username: on Entra
-      # that is the UPN.)
+      - --email-domain=example.com
+      # Dex sets no preferred_username; the e-mail the ACLs are keyed on is the `email`
+      # claim, and federated:id makes the id_token carry federated_claims.connector_id.
       - --oidc-email-claim=email
       - --oidc-groups-claim=groups
-      - --scope=openid email profile groups
+      - --scope=openid email profile groups federated:id
       - --code-challenge-method=S256
       - --client-id=artifacts-dev
       - --client-secret=artifacts-dev-secret-not-a-real-secret
@@ -100,16 +119,17 @@ services:
       - --whitelist-domain=127.0.0.1:8080
       - --reverse-proxy=true
       - --set-xauthrequest=true
-      # the /auth 202 also carries `Authorization: Bearer <id_token>`: the gate reads its `name`
-      # claim as the DISPLAY name plugins show (identity stays X-Auth-Request-Email)
+      # the /auth 202 also carries `Authorization: Bearer <id_token>`: the gate derives provider
+      # and identity from its claims and reads its `name` claim as the DISPLAY name plugins show
       - --set-authorization-header=true
       - --skip-provider-button=true
       # the e2e authenticates with an id_token as Authorization: Bearer instead of a
-      # browser cookie; the proxy validates it against the same issuer.
+      # browser cookie (the id_token comes from the test flow through a broker connector);
+      # this flag is compose-only, the chart refuses it.
       - --skip-jwt-bearer-tokens=true
       - --http-address=0.0.0.0:4180
       - --upstream=static://202
-    # OIDC discovery runs once at startup: wait until Dex answers it
+    # OIDC discovery runs once at startup: wait until the broker Dex answers it
     depends_on: {dex: {condition: service_healthy}}
     restart: on-failure
 
@@ -127,6 +147,12 @@ services:
       GATE_BUCKET: artifacts
       OAUTH2_AUTH_URL: http://oauth2-proxy:4180/oauth2/auth
       PUBLIC_HOST: 127.0.0.1:8080
+      # per-provider domain lists (reserved example domains) and the closed Dex connector-id
+      # map the gate maps federated_claims.connector_id through
+      GATE_MICROSOFT_DOMAINS: example.com
+      GATE_GOOGLE_DOMAINS: example.com
+      GATE_DEX_CONNECTOR_MICROSOFT: microsoft
+      GATE_DEX_CONNECTOR_GOOGLE: google
       GATE_ANONYMOUS_PUB_ENABLED: "true"
       GATE_AUTH_PORT: "8081"
       GATE_ACL_CACHE_SECONDS: ${GATE_ACL_CACHE_SECONDS:-15}

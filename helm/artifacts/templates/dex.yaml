@@ -1,0 +1,312 @@
+{{- /* Dex login broker behind oauth2-proxy: Deployment, Service and the ExternalSecret
+       dex-secrets that renders the one Dex config.yaml (with the client secrets injected from
+       the secret store) into the Secret the Deployment mounts as a directory at /etc/dex.
+
+       Values (dex.*): image (required, @sha256:<64hex>), staticClientID, secretStore.kind
+       (default ClusterSecretStore) / .name, secrets.{microsoft,static}ClientSecretItem (and
+       googleClientSecretItem when googleDomains is non-empty), connectors.microsoft.{id,name,
+       tenant,clientID} (tenant a fixed GUID; groupNameFormat id is hard-coded),
+       connectors.google.{id,name,clientID} when googleDomains is non-empty, runAsUser/
+       runAsGroup (whole numbers > 0), resources (requests/limits cpu, memory,
+       ephemeral-storage). googleDomains lives at the top level (values.yaml).
+
+       The OIDC issuer is derived from artifactsHost (https://<artifactsHost>/dex); the
+       connector redirect URI is https://<artifactsHost>/dex/callback. The old oidcIssuer
+       value is removed and refused. No secret value lives in this chart: placeholders are
+       resolved by External Secrets from the items named in dex.secrets.*Item. */ -}}
+{{- if hasKey .Values "oidcIssuer" }}
+{{- fail "oidcIssuer is removed: the login issuer is the Dex broker at https://<artifactsHost>/dex (derived); remove oidcIssuer from your values" }}
+{{- end }}
+{{- $host := .Values.artifactsHost | default "" }}
+{{- $sso := .Values.namespaces.sso }}
+{{- $dex := .Values.dex | default dict }}
+{{- if not (kindIs "map" $dex) }}
+{{- fail (printf "dex must be a map, got %v" $dex) }}
+{{- end }}
+{{- $image := $dex.image | default "" }}
+{{- if not (and (kindIs "string" $image) (regexMatch "^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$" $image)) }}
+{{- fail (printf "dex.image must be a digest-pinned image reference (<repository>@sha256:<64 lowercase hex>), got %q" (toString $image)) }}
+{{- end }}
+{{- $staticID := $dex.staticClientID | default "" }}
+{{- if not (and (kindIs "string" $staticID) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" $staticID)) }}
+{{- fail (printf "dex.staticClientID is required and must be a client id (letters, digits, . _ -), got %q" (toString $staticID)) }}
+{{- end }}
+{{- $store := $dex.secretStore | default dict }}
+{{- if not (kindIs "map" $store) }}
+{{- fail (printf "dex.secretStore must be a map (kind, name), got %v" $store) }}
+{{- end }}
+{{- $storeKind := $store.kind | default "ClusterSecretStore" }}
+{{- if not (and (kindIs "string" $storeKind) (has $storeKind (list "ClusterSecretStore" "SecretStore"))) }}
+{{- fail (printf "dex.secretStore.kind must be ClusterSecretStore or SecretStore, got %q" (toString $storeKind)) }}
+{{- end }}
+{{- $storeName := $store.name | default "" }}
+{{- if not (and (kindIs "string" $storeName) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $storeName)) }}
+{{- fail (printf "dex.secretStore.name is required, got %q" (toString $storeName)) }}
+{{- end }}
+{{- $sec := $dex.secrets | default dict }}
+{{- if not (kindIs "map" $sec) }}
+{{- fail (printf "dex.secrets must be a map of secret item names, got %v" $sec) }}
+{{- end }}
+{{- $msItem := $sec.microsoftClientSecretItem | default "" }}
+{{- $staticItem := $sec.staticClientSecretItem | default "" }}
+{{- $googItem := $sec.googleClientSecretItem | default "" }}
+{{- range $name := list "microsoftClientSecretItem" "staticClientSecretItem" }}
+{{- $v := index $sec $name }}
+{{- if not (and (kindIs "string" $v) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $v)) }}
+{{- fail (printf "dex.secrets.%s is required (a secret item name: letters, digits, . _ -), got %q" $name (toString $v)) }}
+{{- end }}
+{{- end }}
+{{- $rawGoogle := .Values.googleDomains | default list }}
+{{- if not (kindIs "slice" $rawGoogle) }}
+{{- fail (printf "googleDomains must be a list of domains, got %v" $rawGoogle) }}
+{{- end }}
+{{- $domainRe := "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" }}
+{{- $googleDomains := list }}
+{{- range $d := $rawGoogle }}
+{{- if not (kindIs "string" $d) }}
+{{- fail (printf "googleDomains: %v is not a domain name" $d) }}
+{{- end }}
+{{- if not (regexMatch $domainRe $d) }}
+{{- fail (printf "googleDomains: %q is not a lowercase exact domain name (no wildcard, no leading dot, no `*`)" $d) }}
+{{- end }}
+{{- $googleDomains = append $googleDomains $d }}
+{{- end }}
+{{- $googleDomains = uniq $googleDomains }}
+{{- $googleEnabled := gt (len $googleDomains) 0 }}
+{{- if $googleEnabled }}
+{{- if not (and (kindIs "string" $googItem) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $googItem)) }}
+{{- fail (printf "dex.secrets.googleClientSecretItem is required when googleDomains is non-empty, got %q" (toString $googItem)) }}
+{{- end }}
+{{- end }}
+{{- $conns := $dex.connectors | default dict }}
+{{- if not (kindIs "map" $conns) }}
+{{- fail (printf "dex.connectors must be a map (microsoft, google), got %v" $conns) }}
+{{- end }}
+{{- $ms := $conns.microsoft | default dict }}
+{{- if not (kindIs "map" $ms) }}
+{{- fail (printf "dex.connectors.microsoft must be a map, got %v" $ms) }}
+{{- end }}
+{{- $idRe := "^[a-z0-9][a-z0-9-]{0,31}$" }}
+{{- $nameRe := "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$" }}
+{{- $clientRe := "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }}
+{{- $msID := $ms.id | default "" }}
+{{- $msName := $ms.name | default "" }}
+{{- $msTenant := $ms.tenant | default "" }}
+{{- $msClient := $ms.clientID | default "" }}
+{{- if not (and (kindIs "string" $msID) (regexMatch $idRe $msID)) }}
+{{- fail (printf "dex.connectors.microsoft.id is required (^[a-z0-9][a-z0-9-]{0,31}$), got %q" (toString $msID)) }}
+{{- end }}
+{{- if not (and (kindIs "string" $msName) (regexMatch $nameRe $msName)) }}
+{{- fail (printf "dex.connectors.microsoft.name is required (a plain display name), got %q" (toString $msName)) }}
+{{- end }}
+{{- if not (kindIs "string" $msTenant) }}
+{{- fail (printf "dex.connectors.microsoft.tenant must be a fixed single-tenant directory GUID, got %v" $msTenant) }}
+{{- end }}
+{{- if has $msTenant (list "common" "organizations" "consumers") }}
+{{- fail (printf "dex.connectors.microsoft.tenant %q is refused: a fixed single-tenant directory GUID is required (never common, organizations or consumers)" $msTenant) }}
+{{- end }}
+{{- if not (regexMatch "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" $msTenant) }}
+{{- fail (printf "dex.connectors.microsoft.tenant must be a single-tenant directory GUID (lowercase hex), got %q" $msTenant) }}
+{{- end }}
+{{- if not (and (kindIs "string" $msClient) (regexMatch $clientRe $msClient)) }}
+{{- fail (printf "dex.connectors.microsoft.clientID is required, got %q" (toString $msClient)) }}
+{{- end }}
+{{- $g := $conns.google | default dict }}
+{{- if not (kindIs "map" $g) }}
+{{- fail (printf "dex.connectors.google must be a map, got %v" $g) }}
+{{- end }}
+{{- $gID := $g.id | default "" }}
+{{- $gName := $g.name | default "" }}
+{{- $gClient := $g.clientID | default "" }}
+{{- if $googleEnabled }}
+{{- if not (and (kindIs "string" $gID) (regexMatch $idRe $gID)) }}
+{{- fail (printf "dex.connectors.google.id is required when googleDomains is non-empty (^[a-z0-9][a-z0-9-]{0,31}$), got %q" (toString $gID)) }}
+{{- end }}
+{{- if eq $gID $msID }}
+{{- fail (printf "dex.connectors.google.id must differ from dex.connectors.microsoft.id (both %q)" $gID) }}
+{{- end }}
+{{- if not (and (kindIs "string" $gName) (regexMatch $nameRe $gName)) }}
+{{- fail (printf "dex.connectors.google.name is required when googleDomains is non-empty, got %q" (toString $gName)) }}
+{{- end }}
+{{- if not (and (kindIs "string" $gClient) (regexMatch $clientRe $gClient)) }}
+{{- fail (printf "dex.connectors.google.clientID is required when googleDomains is non-empty, got %q" (toString $gClient)) }}
+{{- end }}
+{{- end }}
+{{- range $name := list "runAsUser" "runAsGroup" }}
+{{- $v := index $dex $name }}
+{{- if not (and (or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v)) (regexMatch "^[1-9][0-9]{0,5}$" (toString $v))) }}
+{{- fail (printf "dex.%s must be a positive whole number (> 0), got %v" $name $v) }}
+{{- end }}
+{{- end }}
+{{- $res := $dex.resources | default dict }}
+{{- if not (kindIs "map" $res) }}
+{{- fail (printf "dex.resources must be a map (requests, limits), got %v" $res) }}
+{{- end }}
+{{- range $rname := list "requests" "limits" }}
+{{- $r := index $res $rname }}
+{{- if not (kindIs "map" $r) }}
+{{- fail (printf "dex.resources.%s is required (cpu, memory, ephemeral-storage), got %v" $rname $r) }}
+{{- end }}
+{{- range $rk := list "cpu" "memory" "ephemeral-storage" }}
+{{- $rv := index $r $rk }}
+{{- if not (and (kindIs "string" $rv) (ne $rv "")) }}
+{{- fail (printf "dex.resources.%s.%s is required, got %v" $rname $rk $rv) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $issuer := printf "https://%s/dex" $host }}
+{{- $callback := printf "https://%s/dex/callback" $host }}
+{{- $proxyCallback := printf "https://%s/oauth2-artifacts/callback" $host }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dex
+  namespace: {{ $sso }}
+  labels:
+    app.kubernetes.io/name: dex
+    app.kubernetes.io/part-of: artifacts
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dex
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dex
+        app.kubernetes.io/part-of: artifacts
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ int $dex.runAsUser }}
+        runAsGroup: {{ int $dex.runAsGroup }}
+        fsGroup: {{ int $dex.runAsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dex
+          image: {{ $image | quote }}
+          command: ["dex", "serve", "/etc/dex/config.yaml"]
+          ports:
+            - {name: http, containerPort: 5556, protocol: TCP}
+          livenessProbe:
+            httpGet: {path: /dex/healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /dex/healthz, port: http}
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml $dex.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: dex-secrets, mountPath: /etc/dex, readOnly: true}
+      volumes:
+        - name: dex-secrets
+          secret:
+            secretName: dex-secrets
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dex
+  namespace: {{ $sso }}
+  labels:
+    app.kubernetes.io/name: dex
+    app.kubernetes.io/part-of: artifacts
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dex
+  ports:
+    - {name: http, port: 5556, targetPort: http, protocol: TCP}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: dex-secrets
+  namespace: {{ $sso }}
+  labels:
+    app.kubernetes.io/name: dex
+    app.kubernetes.io/part-of: artifacts
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: {{ $storeKind }}
+    name: {{ $storeName }}
+  target:
+    name: dex-secrets
+    creationPolicy: Owner
+    template:
+      metadata:
+        labels:
+          velero.io/exclude-from-backup: "true"
+      mergePolicy: Replace
+      data:
+        config.yaml: |-
+          issuer: {{ $issuer | quote }}
+          storage:
+            type: memory
+          web:
+            http: "0.0.0.0:5556"
+          oauth2:
+            skipApprovalScreen: true
+            responseTypes: ["code"]
+            grantTypes: ["authorization_code"]
+          expiry:
+            idTokens: 24h
+            authRequests: 1h
+            signingKeys: 6h
+          enablePasswordDB: false
+          staticClients:
+            - id: {{ $staticID | quote }}
+              name: artifacts
+              secret: {{ "{{ .static_client_secret }}" }}
+              redirectURIs:
+                - {{ $proxyCallback | quote }}
+          connectors:
+            - type: microsoft
+              id: {{ $msID | quote }}
+              name: {{ $msName | quote }}
+              config:
+                clientID: {{ $msClient | quote }}
+                clientSecret: {{ "{{ .microsoft_client_secret }}" }}
+                redirectURI: {{ $callback | quote }}
+                tenant: {{ $msTenant | quote }}
+                groupNameFormat: id
+                promptType: select_account
+            {{- if $googleEnabled }}
+            - type: google
+              id: {{ $gID | quote }}
+              name: {{ $gName | quote }}
+              config:
+                clientID: {{ $gClient | quote }}
+                clientSecret: {{ "{{ .google_client_secret }}" }}
+                redirectURI: {{ $callback | quote }}
+                hostedDomains:
+                  {{- range $d := $googleDomains }}
+                  - {{ $d | quote }}
+                  {{- end }}
+            {{- end }}
+  data:
+    - secretKey: microsoft_client_secret
+      remoteRef:
+        key: {{ $msItem | quote }}
+    - secretKey: static_client_secret
+      remoteRef:
+        key: {{ $staticItem | quote }}
+    {{- if $googleEnabled }}
+    - secretKey: google_client_secret
+      remoteRef:
+        key: {{ $googItem | quote }}
+    {{- end }}

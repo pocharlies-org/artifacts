@@ -19,6 +19,37 @@
 {{- $bucket := include "artifacts.bucket" . }}
 {{- $sso := .Values.namespaces.sso }}
 {{- $hostMatch := include "artifacts.hostMatch" . }}
+{{- /* Dex browser allow-list (priority 350): auth chooser/connector start, callback and static/
+       theme assets only, GET/HEAD only. The connector ids come from dex.connectors.*.id; the
+       Google id clause is omitted when googleDomains is empty. Operational Dex endpoints
+       (/dex/token, /dex/keys, /.well-known/openid-configuration, /dex/userinfo, /dex/healthz,
+       /dex/metrics, /dex/, /dex/approval) are never matched here: the internal face reaches
+       them through dex-internal-routes; the public face keeps only artifacts-routes and
+       plugins-routes. */ -}}
+{{- $dexRaw := .Values.dex | default dict }}
+{{- $dexValues := dict }}
+{{- if kindIs "map" $dexRaw }}
+{{- $dexValues = $dexRaw }}
+{{- end }}
+{{- $dexConnectors := dict }}
+{{- $connsRaw := $dexValues.connectors | default dict }}
+{{- if kindIs "map" $connsRaw }}
+{{- $dexConnectors = $connsRaw }}
+{{- end }}
+{{- $dexMicrosoft := dict }}
+{{- $msRaw := $dexConnectors.microsoft | default dict }}
+{{- if kindIs "map" $msRaw }}
+{{- $dexMicrosoft = $msRaw }}
+{{- end }}
+{{- $dexMicrosoftID := $dexMicrosoft.id | default "" }}
+{{- $dexGoogle := dict }}
+{{- $gRaw := $dexConnectors.google | default dict }}
+{{- if kindIs "map" $gRaw }}
+{{- $dexGoogle = $gRaw }}
+{{- end }}
+{{- $dexGoogleID := $dexGoogle.id | default "" }}
+{{- $googleRaw := .Values.googleDomains | default list }}
+{{- $dexGoogleEnabled := and (kindIs "slice" $googleRaw) (gt (len $googleRaw) 0) }}
 {{- /* Edge block: a request carrying the unsigned-payload trailer sha256 or a snowball extract
        header matches no MinIO-backed rule (MinIO 400s on them anyway). Rule 1 (the gate's 405)
        is not MinIO-backed and is left as it is. */ -}}
@@ -152,7 +183,19 @@ spec:
         && !PathPrefix(`/_gate/plugin/`){{ if $pubViaGate }} && !Path(`/_gate/pub-auth`){{ end }}
       services:
         - {name: artifact-gate, namespace: {{ $sso }}, port: 8080}
-    # 5. oauth2-proxy browser endpoints for this host: an ALLOW-LIST, nothing else under the
+    # 5. Dex login broker browser endpoints: an ALLOW-LIST on both faces (through the same
+    #    render), GET/HEAD only. Routed: /dex/auth (connector chooser), /dex/auth/<id> for
+    #    each configured connector, /dex/callback, Dex static files and theme assets (the
+    #    stylesheet/logo/favicon its login page references). Operational endpoints are NOT
+    #    routed here (internal only, dex-internal-routes). Paths and query strings outside the
+    #    allow-list fall through to the bare 404.
+    - kind: Rule
+      priority: 350
+      match: >-
+        {{ $hostMatch }} && (Method(`GET`) || Method(`HEAD`)) && (Path(`/dex/auth`) || Path(`/dex/auth/{{ $dexMicrosoftID }}`){{ if $dexGoogleEnabled }} || Path(`/dex/auth/{{ $dexGoogleID }}`){{ end }} || Path(`/dex/callback`) || PathRegexp(`^/dex/static/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`) || PathRegexp(`^/dex/theme/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`))
+      services:
+        - {name: dex, namespace: {{ $sso }}, port: 5556}
+    # 6. oauth2-proxy browser endpoints for this host: an ALLOW-LIST, nothing else under the
     #    prefix is routed. oauth2-proxy runs with --upstream=static://202 and
     #    --set-authorization-header, so EVERY path its own router does not claim (/auth, which
     #    only the gate calls in-cluster, but also /zzz, /, /ping, /userinfo, /sign_inX,

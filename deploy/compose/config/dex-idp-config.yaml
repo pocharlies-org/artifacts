@@ -1,0 +1,41 @@
+# Test upstream IdP for the compose stack: a second Dex instance (same pinned image) with a
+# local password database and three example users. The broker Dex's microsoft and google
+# connectors point here, so both connectors use the same upstream users and the full browser
+# flow can be exercised without any real identity provider. Fixed dev placeholders only.
+# The issuer is literal on purpose: http://127.0.0.1:5557/dex is this Dex on the shared network
+# namespace, reachable from the host browser (published port) and from the broker Dex.
+issuer: http://127.0.0.1:5557/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5557
+oauth2:
+  skipApprovalScreen: true
+enablePasswordDB: true
+staticPasswords:
+  - email: "test@example.com"
+    # bcrypt of "test-password" (dev only)
+    hash: "$2a$10$jBIY5t1en/2umGuVZX/EZOFaR17ROfctS1iFlRQM0osvj7Et/vrNS"
+    username: "Test One"
+    userID: "00000000-0000-4000-8000-000000000004"
+  - email: "test2@example.com"
+    # bcrypt of "test2-password" (dev only)
+    hash: "$2a$10$QBxGuMEVwvFSrdEZYDu/YO/3gqRihjmnTepaiCb5ReH6gcJ7aMLTy"
+    username: "Test Two"
+    userID: "00000000-0000-4000-8000-000000000005"
+  - email: "test3@example.com"
+    # bcrypt of "test3-password" (dev only)
+    hash: "$2a$10$eOKMrF/MQViLptht4wQ0zOqENduSBbGFb0E9uLFklpb6A/bN9Un26"
+    username: "Test Three"
+    userID: "00000000-0000-4000-8000-000000000006"
+staticClients:
+  - id: broker-microsoft
+    secret: broker-microsoft-secret-not-a-real-secret
+    name: broker microsoft
+    redirectURIs:
+      - "http://127.0.0.1:5556/dex/callback"
+  - id: broker-google
+    secret: broker-google-secret-not-a-real-secret
+    name: broker google
+    redirectURIs:
+      - "http://127.0.0.1:5556/dex/callback"

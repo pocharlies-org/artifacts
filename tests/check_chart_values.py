@@ -13,7 +13,12 @@ every successful render), the container resources of the gate, the login proxy a
 bootstrap Job (ephemeral-storage from values), the route that keeps /_gate/plugin/ off the
 public gate listener, and the
 example login-proxy image (digest-pinned, v7.15.5 or newer, the same image the compose stack
-runs), the names written into Traefik rules: artifactsHost, artifactsExtraHosts and
+runs), the Dex login broker (digest-pinned image, issuer/redirect derivation, the two
+connector config shapes and guards, pod hardening, the single-config ExternalSecret
+dex-secrets with mergePolicy Replace and directory mount, internal-only dex-internal-routes,
+the browser route allow-list on artifacts-routes, gate per-provider domain/connector env,
+--email-domain union with never `*`, cookie/session flags unchanged, oidcIssuer removed and
+refused), the names written into Traefik rules: artifactsHost, artifactsExtraHosts and
 plugins[].pathPrefix (a safe charset only, so a backtick can never rewrite a rule),
 minio.bucket (an S3 bucket name only, for the same reason), the gate's request-access
 caps (gate.requestCaps, whole numbers only), and plugins[].defaultView (a boolean on at most
@@ -185,7 +190,12 @@ def winner(text, path):
     return []
 
 
-INGRESS_ROUTES = ("artifacts-routes", "artifacts-plugin-canvas")
+def winner_in(doc, path):
+    """Service names of the rule Traefik picks for a GET of path inside one rendered object."""
+    return winner(doc, path)
+
+
+INGRESS_ROUTES = ("artifacts-routes", "dex-internal-routes", "artifacts-plugin-canvas")
 PLUGIN = [{"name": "canvas", "pathPrefix": "/_canvas/", "service": "artifact-canvas", "port": 8080}]
 GATE_RES = {"limits": {"cpu": "200m", "memory": "128Mi"}, "requests": {"cpu": "25m", "memory": "64Mi"}}
 JOB_RES = {"limits": {"cpu": "200m", "memory": "128Mi"}, "requests": {"cpu": "10m", "memory": "32Mi"}}
@@ -210,8 +220,13 @@ check([ln.strip() for ln in csp if not ln.strip().startswith("#")]
           "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer"],
       "artifacts-csp sends exactly the sandbox CSP, nosniff and no-referrer")
 args = proxy_args(default)
-check([a for a in args if a.startswith("--email-domain")] == ["--email-domain=*"],
-      "default: login proxy keeps --email-domain=* (no domain list)")
+check([a for a in args if a.startswith("--email-domain")] == ["--email-domain=example.com"],
+      "default: login proxy renders --email-domain from the configured domain list, never *")
+check("--oidc-issuer-url=https://artifacts.example.com/dex" in args,
+      "default: login proxy issuer is the Dex broker derived from artifactsHost")
+check("--oidc-email-claim=email" in args, "default: login proxy reads the email claim from Dex")
+check("--scope=openid email profile groups federated:id" in args,
+      "default: login proxy requests groups and federated:id (connector claim)")
 check(not [a for a in args if a.startswith(("--trusted-proxy-ip", "--trusted-ip"))],
       "default: no --trusted-proxy-ip and no --trusted-ip (trusted proxies are set by value only)")
 check(args[-1] == "--silence-ping-logging=true", "default: no extra args after the chart's flags")
@@ -232,7 +247,11 @@ check(resources(docs[("Deployment", "oauth2-proxy-artifacts")]) == GATE_RES,
       "default: login proxy resources unchanged (25m/64Mi requests, 200m/128Mi limits)")
 check(resources(docs[("Job", "artifacts-bootstrap")]) == JOB_RES,
       "default: bootstrap Job resources unchanged (10m/32Mi requests, 200m/128Mi limits)")
-check("ephemeral-storage" not in default, "default: no ephemeral-storage anywhere")
+check(all("ephemeral-storage" not in json.dumps(resources(documents(default)[(k, n)]))
+          for k, n in (("Deployment", "artifact-gate"),
+                       ("Deployment", "oauth2-proxy-artifacts"),
+                       ("Job", "artifacts-bootstrap"))),
+      "default: gate, login proxy and bootstrap Job have no ephemeral-storage (Dex requires it)")
 env = gate_env(docs[("Deployment", "artifact-gate")])
 check((env.get("GATE_REQUESTER_RATE_LIMIT_MAX"), env.get("GATE_OWNER_PENDING_MAX")) == ("20", "10"),
       "default: request caps 20 per requester and 10 open per owner, as quoted strings")
@@ -260,7 +279,7 @@ full = ok_render({
 })
 docs = documents(full)
 check(sorted(n for k, n in docs if k == "IngressRoute") == sorted(INGRESS_ROUTES),
-      "set: two IngressRoutes rendered (artifacts host + plugin)")
+      "set: three IngressRoutes rendered (artifacts host + internal Dex + plugin)")
 for name in INGRESS_ROUTES:
     check(annotations(docs[("IngressRoute", name)]) == ANN,
           "set: IngressRoute %s carries exactly kubernetes.io/ingress.class: traefik-internal" % name)
@@ -298,6 +317,298 @@ check(resources(docs[("Job", "artifacts-bootstrap")]) == with_eph(JOB_RES),
 check(ok_render({"oauth2Proxy": {"emailDomains": [".example.com"]}}).count("- --email-domain=.example.com") == 1,
       "set: a leading-dot subdomain entry is accepted")
 
+# ---- Dex login broker: values, config, hardening, ExternalSecret and routes ---------------
+DEX_RES = {"limits": {"cpu": "200m", "memory": "128Mi", "ephemeral-storage": "64Mi"},
+           "requests": {"cpu": "25m", "memory": "64Mi", "ephemeral-storage": "16Mi"}}
+DEX_FULL = {
+    "googleDomains": ["example.org", "example.com", "example.com"],
+    "oauth2Proxy": {"emailDomains": ["example.com", "example.net"]},
+    "dex": {
+        "image": "registry.example.com/dexidp/dex:v2.41.1@sha256:" + "a" * 64,
+        "staticClientID": "proxy-client-example",
+        "secretStore": {"kind": "SecretStore", "name": "store-example"},
+        "secrets": {"microsoftClientSecretItem": "item-ms",
+                    "googleClientSecretItem": "item-google",
+                    "staticClientSecretItem": "item-static"},
+        "connectors": {
+            "microsoft": {"id": "ms-login", "name": "Microsoft Example",
+                          "tenant": "00000000-0000-4000-8000-0000000000aa",
+                          "clientID": "00000000-0000-4000-8000-0000000000bb"},
+            "google": {"id": "google-login", "name": "Google Example",
+                       "clientID": "00000000-0000-4000-8000-0000000000cc"}},
+        "runAsUser": 1001, "runAsGroup": 1001,
+        "resources": DEX_RES,
+    },
+}
+both = ok_render(DEX_FULL)
+both_docs = documents(both)
+for kind, name in (("Deployment", "dex"), ("Service", "dex"),
+                   ("ExternalSecret", "dex-secrets"), ("IngressRoute", "dex-internal-routes")):
+    check((kind, name) in both_docs, "dex: chart renders %s/%s" % (kind, name))
+check(sorted(k for k in both_docs if k[0] == "ExternalSecret") == [("ExternalSecret", "dex-secrets")],
+      "dex: exactly one ExternalSecret dex-secrets (the config and its secrets)")
+check(("Deployment", "dex") in documents(default) and ("Service", "dex") in documents(default),
+      "dex: default example values render the Dex Deployment and Service (Microsoft connector only)")
+
+# example values.yaml + googleDomains render both connectors (test values)
+example_google = ok_render({"googleDomains": ["example.com"]})
+eg_es = documents(example_google)[("ExternalSecret", "dex-secrets")]
+check('type: microsoft' in eg_es and 'type: google' in eg_es and '- "example.com"' in eg_es,
+      "dex: example values + googleDomains render the Microsoft and Google connectors")
+
+dex_dep = both_docs[("Deployment", "dex")]
+for needle, msg in (
+        ("replicas: 1", "dex: replicas is 1"),
+        ("type: Recreate", "dex: strategy is Recreate"),
+        ("automountServiceAccountToken: false", "dex: no automounted service account token"),
+        ("runAsNonRoot: true", "dex: runAsNonRoot true"),
+        ("runAsUser: 1001", "dex: explicit runAsUser from values"),
+        ("runAsGroup: 1001", "dex: explicit runAsGroup from values"),
+        ("fsGroup: 1001", "dex: fsGroup matches runAsGroup for the 0400 secret mount"),
+        ("type: RuntimeDefault", "dex: seccompProfile RuntimeDefault"),
+        ("allowPrivilegeEscalation: false", "dex: allowPrivilegeEscalation false"),
+        ("readOnlyRootFilesystem: true", "dex: readOnlyRootFilesystem true"),
+        ('drop: ["ALL"]', "dex: capabilities drop ALL"),
+        ('image: "registry.example.com/dexidp/dex:v2.41.1@sha256:' + "a" * 64 + '"',
+         "dex: digest-pinned image from values"),
+        ('command: ["dex", "serve", "/etc/dex/config.yaml"]',
+         "dex: command serves /etc/dex/config.yaml"),
+        ("{name: http, containerPort: 5556, protocol: TCP}", "dex: http container port 5556"),
+        ("- {name: dex-secrets, mountPath: /etc/dex, readOnly: true}",
+         "dex: secret mounted as a directory at /etc/dex readOnly"),
+        ("secretName: dex-secrets", "dex: volume uses the dex-secrets Secret"),
+        ("defaultMode: 0400", "dex: secret files mode 0400"),
+):
+    check(needle in dex_dep, msg)
+check(dex_dep.count("{path: /dex/healthz, port: http}") == 2,
+      "dex: liveness and readiness probes hit /dex/healthz on the internal port only")
+check("env:" not in dex_dep and "secretKeyRef" not in dex_dep and "subPath" not in dex_dep
+      and "configMap:" not in dex_dep,
+      "dex: no env/secretKeyRef/subPath/ConfigMap for the Dex config or secrets")
+check(resources(dex_dep) == DEX_RES,
+      "dex: resources are the required requests/limits cpu/memory/ephemeral-storage")
+check("HorizontalPodAutoscaler" not in both and "kind: HPA" not in both,
+      "dex: no HPA/NBA")
+check("{name: http, port: 5556, targetPort: http, protocol: TCP}" in both_docs[("Service", "dex")],
+      "dex: Service exposes port 5556")
+
+es = both_docs[("ExternalSecret", "dex-secrets")]
+for needle, msg in (
+        ("creationPolicy: Owner", "dex-secrets: creationPolicy Owner"),
+        ("mergePolicy: Replace", "dex-secrets: template mergePolicy Replace"),
+        ('velero.io/exclude-from-backup: "true"', "dex-secrets: velero exclude-from-backup label"),
+        ("kind: SecretStore", "dex-secrets: secretStoreRef kind from values"),
+        ("name: store-example", "dex-secrets: secretStoreRef name from values"),
+        ('issuer: "https://artifacts.example.com/dex"', "dex config: derived issuer"),
+        ("type: memory", "dex config: memory storage"),
+        ('http: "0.0.0.0:5556"', "dex config: web.http 0.0.0.0:5556"),
+        ("enablePasswordDB: false", "dex config: enablePasswordDB false"),
+        ("skipApprovalScreen: true", "dex config: skipApprovalScreen true"),
+        ('responseTypes: ["code"]', "dex config: responseTypes code"),
+        ('grantTypes: ["authorization_code"]', "dex config: grantTypes authorization_code"),
+        ("idTokens: 24h", "dex config: idTokens 24h"),
+        ("authRequests: 1h", "dex config: authRequests 1h"),
+        ("signingKeys: 6h", "dex config: signingKeys 6h"),
+        ("groupNameFormat: id", "dex config: Microsoft groupNameFormat id"),
+        ("promptType: select_account", "dex config: Microsoft promptType select_account"),
+        ('tenant: "00000000-0000-4000-8000-0000000000aa"', "dex config: fixed Microsoft tenant GUID"),
+        ('redirectURI: "https://artifacts.example.com/dex/callback"', "dex config: derived connector redirect URI"),
+        ('- "https://artifacts.example.com/oauth2-artifacts/callback"',
+         "dex config: static client redirect URI exact"),
+        ('- id: "proxy-client-example"', "dex config: one static client from staticClientID"),
+        ("{{ .static_client_secret }}", "dex config: static client secret placeholder"),
+        ("{{ .microsoft_client_secret }}", "dex config: Microsoft client secret placeholder"),
+        ("{{ .google_client_secret }}", "dex config: Google client secret placeholder"),
+        ("type: microsoft", "dex config: Microsoft connector"),
+        ("type: google", "dex config: Google connector"),
+        ('hostedDomains:', "dex config: Google hostedDomains"),
+        ('- "example.org"', "dex config: hostedDomains has example.org"),
+        ('- "example.com"', "dex config: hostedDomains has example.com"),
+        ('id: "ms-login"', "dex config: Microsoft connector id from values"),
+        ('id: "google-login"', "dex config: Google connector id from values"),
+        ("secretKey: microsoft_client_secret", "dex-secrets: Microsoft item mapped"),
+        ("secretKey: static_client_secret", "dex-secrets: static client item mapped"),
+        ("secretKey: google_client_secret", "dex-secrets: Google item mapped"),
+        ('key: "item-ms"', "dex-secrets: Microsoft item name from values"),
+        ('key: "item-static"', "dex-secrets: static item name from values"),
+        ('key: "item-google"', "dex-secrets: Google item name from values"),
+):
+    check(needle in es, msg)
+for absent, msg in (
+        ("staticPasswords", "no staticPasswords"),
+        ("passwordConnector", "no passwordConnector"),
+        ("password grant", "no password grant"),
+        ("type: local", "no local connector"),
+        ("emailToLowercase", "no emailToLowercase"),
+        ("domainToAdminEmail", "no domainToAdminEmail"),
+        ("serviceAccountFilePath", "no Google service account"),
+        ("pprof", "no debug/pprof"),
+        ("metrics", "no metrics listener"),
+        ("grpc", "no gRPC"),
+        ("scopes:", "no explicit connector scopes"),
+):
+    check(absent not in es, "dex config: " + msg)
+check(es.count("promptType:") == 1, "dex config: promptType on the Microsoft connector only")
+check(es.count("staticClients:") == 1 and es.count("- id:") == 1,
+      "dex config: exactly one static client")
+check(es.count("redirectURI:") == 2, "dex config: both connectors have the derived redirectURI")
+check(es.count("secretKey:") == 3, "dex-secrets: exactly the three items mapped when Google is on")
+tmpl_data = block(es, "data", 6) or []
+tmpl_keys = [ln.strip().split(":", 1)[0] for ln in tmpl_data
+             if len(ln) - len(ln.lstrip()) == 8 and ln.strip() and not ln.strip().startswith("#")]
+check(tmpl_keys == ["config.yaml"], "dex-secrets: template.data has the single key config.yaml")
+def_es = documents(default)[("ExternalSecret", "dex-secrets")]
+check(def_es.count("secretKey:") == 2 and "google_client_secret" not in def_es
+      and "type: google" not in def_es and "hostedDomains" not in def_es,
+      "dex: googleDomains empty disables the Google connector and its secret mapping")
+env_both = gate_env(both_docs[("Deployment", "artifact-gate")])
+env_def = gate_env(documents(default)[("Deployment", "artifact-gate")])
+check(env_both.get("GATE_MICROSOFT_DOMAINS") == "example.com,example.net",
+      "gate env: GATE_MICROSOFT_DOMAINS from oauth2Proxy.emailDomains joined")
+check(env_both.get("GATE_GOOGLE_DOMAINS") == "example.org,example.com",
+      "gate env: GATE_GOOGLE_DOMAINS from googleDomains deduplicated joined")
+check(env_both.get("GATE_DEX_CONNECTOR_MICROSOFT") == "ms-login",
+      "gate env: GATE_DEX_CONNECTOR_MICROSOFT from dex.connectors.microsoft.id")
+check(env_both.get("GATE_DEX_CONNECTOR_GOOGLE") == "google-login",
+      "gate env: GATE_DEX_CONNECTOR_GOOGLE from dex.connectors.google.id")
+check(env_def.get("GATE_GOOGLE_DOMAINS") == "" and "GATE_DEX_CONNECTOR_GOOGLE" not in env_def
+      and env_def.get("GATE_DEX_CONNECTOR_MICROSOFT") == "microsoft",
+      "gate env: Google disabled renders empty GATE_GOOGLE_DOMAINS and no GATE_DEX_CONNECTOR_GOOGLE")
+
+args_both = proxy_args(both)
+check([a for a in args_both if a.startswith("--email-domain")]
+      == ["--email-domain=example.com", "--email-domain=example.net", "--email-domain=example.org"],
+      "login proxy: --email-domain is the deduplicated union of emailDomains and googleDomains")
+for flag in ("--cookie-secure=true", "--cookie-name=_oauth2_proxy_artifacts",
+             "--cookie-samesite=lax", "--cookie-expire=8h", "--cookie-csrf-expire=1h",
+             "--prompt=select_account", "--set-xauthrequest=true",
+             "--set-authorization-header=true", "--pass-access-token=false",
+             "--skip-provider-button=true", "--oidc-email-claim=email",
+             "--scope=openid email profile groups federated:id"):
+    check(flag in args_both, "login proxy: flag %s unchanged/present" % flag)
+check(not [a for a in args_both if a == "--email-domain=*"
+           or a.startswith(("--skip-jwt-bearer-tokens", "--trusted-ip", "--cookie-domain",
+                            "--insecure-"))
+           or a == "--skip-oidc-discovery"],
+      "login proxy: forbidden flags and --email-domain=* absent, no --skip-oidc-discovery")
+
+# routes: browser allow-list on artifacts-routes (both faces) and internal-only operational route
+art_doc = both_docs[("IngressRoute", "artifacts-routes")]
+int_doc = both_docs[("IngressRoute", "dex-internal-routes")]
+for path in ("/dex/auth", "/dex/auth/ms-login", "/dex/auth/google-login", "/dex/callback",
+             "/dex/static/main.css", "/dex/static/css/bulma.min.css", "/dex/theme/styles.css",
+             "/dex/theme/favicon.png"):
+    check(winner_in(art_doc, path) == ["dex"], "route: browser path %s reaches dex" % path)
+for path in ("/dex/token", "/dex/keys", "/dex/.well-known/openid-configuration",
+             "/dex/userinfo", "/dex/healthz", "/dex/metrics", "/dex/", "/dex/approval",
+             "/dex/auth/other", "/dex/auth/ms-loginmore", "/dex/static/../main.css"):
+    check(winner_in(art_doc, path) != ["dex"],
+          "route: %s never reaches dex on the browser route" % path)
+disabled_art = documents(default)[("IngressRoute", "artifacts-routes")]
+check(winner_in(disabled_art, "/dex/auth/microsoft") == ["dex"]
+      and winner_in(disabled_art, "/dex/auth/google") != ["dex"],
+      "route: Google connector id clause is omitted when googleDomains is empty")
+dex_rule = next(r for r in routing.routes(art_doc) if "/dex/auth" in r[1])
+check(dex_rule[0] == 350 and "Method(`GET`) || Method(`HEAD`)" in dex_rule[1]
+      and "POST" not in dex_rule[1],
+      "route: Dex browser rule priority 350, GET/HEAD only")
+for path in ("/dex/.well-known/openid-configuration", "/dex/keys", "/dex/token", "/dex/userinfo"):
+    check(winner_in(int_doc, path) == ["dex"],
+          "route: internal Dex endpoint %s reaches dex (internal route only)" % path)
+for path in ("/dex/auth", "/dex/callback", "/dex/static/main.css", "/dex/healthz", "/dex/metrics",
+             "/dex/approval"):
+    check(winner_in(int_doc, path) == [],
+          "route: internal Dex route does not match %s" % path)
+int_rule = next(r for r in routing.routes(int_doc) if "/dex/token" in r[1])
+check(int_rule[0] == 350 and "Method(" not in int_rule[1]
+      and "name: dex-internal-routes" not in art_doc
+      and not any(r[1] and "/dex/.well-known" in r[1] for r in routing.routes(art_doc)),
+      "route: dex-internal-routes priority 350 without method restriction, separate from artifacts-routes")
+
+# Google disabled values still render when the Google fields/item are cleared
+no_google = ok_render({"dex": {"secrets": {"googleClientSecretItem": ""},
+                               "connectors": {"google": {"id": "", "name": "", "clientID": ""}}}})
+check("GATE_DEX_CONNECTOR_GOOGLE" not in gate_env(documents(no_google)[("Deployment", "artifact-gate")])
+      and "type: google" not in documents(no_google)[("ExternalSecret", "dex-secrets")],
+      "dex: Google connector fields are not required when googleDomains is empty")
+
+# Dex guard refusals
+gopts = {
+    "googleDomains": ["example.com"],
+    "dex": {"secrets": {"googleClientSecretItem": "dex-google-client-secret"},
+            "connectors": {"google": {"id": "google", "name": "Google",
+                                      "clientID": "00000000-0000-4000-8000-000000000003"}}},
+}
+def dex_case(**paths):
+    v = json.loads(json.dumps(gopts))
+    for path, val in paths.items():
+        d = v
+        parts = path.split("__")
+        for k in parts[:-1]:
+            d = d.setdefault(k, {})
+        d[parts[-1]] = val
+    return v
+dex_refusals = [
+    ({"oidcIssuer": "https://login.example.com/x"}, "oidcIssuer is removed"),
+    ({"oauth2Proxy": {"emailDomains": []}}, "at least one sign-in domain"),
+    ({"dex": "x"}, "dex must be a map"),
+    ({"googleDomains": "example.com"}, "googleDomains must be a list"),
+    ({"googleDomains": [123]}, "googleDomains"),
+    ({"googleDomains": ["*"]}, "googleDomains"),
+    ({"googleDomains": ["Example.com"]}, "googleDomains"),
+    ({"googleDomains": [".example.com"]}, "googleDomains"),
+    ({"googleDomains": ["*.example.org"]}, "googleDomains"),
+    ({"googleDomains": ["localhost"]}, "googleDomains"),
+    ({"googleDomains": ["example.com", ""]}, "googleDomains"),
+    ({"googleDomains": ["example.com", "bad_example.com"]}, "googleDomains"),
+    ({"googleDomains": ["example.com", "-bad.example.com"]}, "googleDomains"),
+    (dex_case(dex__secrets__googleClientSecretItem=""), "googleClientSecretItem"),
+    (dex_case(dex__connectors__google__id=""), "connectors.google.id"),
+    (dex_case(dex__connectors__google__id="BadID"), "connectors.google.id"),
+    (dex_case(dex__connectors__google__id="microsoft"), "must differ"),
+    (dex_case(dex__connectors__google__name=""), "connectors.google.name"),
+    (dex_case(dex__connectors__google__clientID=""), "connectors.google.clientID"),
+    ({"dex": {"image": ""}}, "dex.image"),
+    ({"dex": {"image": "dexidp/dex:v2.41.1"}}, "dex.image"),
+    ({"dex": {"image": "dexidp/dex:v2.41.1@sha256:abc"}}, "dex.image"),
+    ({"dex": {"image": "dexidp/dex:v2.41.1@sha256:" + "A" * 64}}, "dex.image"),
+    ({"dex": {"image": "dexidp/dex@sha256:" + "a" * 63}}, "dex.image"),
+    ({"dex": {"staticClientID": ""}}, "dex.staticClientID"),
+    ({"dex": {"staticClientID": "bad id"}}, "dex.staticClientID"),
+    ({"dex": {"secretStore": {"kind": "Bogus"}}}, "dex.secretStore.kind"),
+    ({"dex": {"secretStore": {"name": ""}}}, "dex.secretStore.name"),
+    ({"dex": {"secrets": {"microsoftClientSecretItem": ""}}}, "microsoftClientSecretItem"),
+    ({"dex": {"secrets": {"staticClientSecretItem": "bad item"}}}, "staticClientSecretItem"),
+    ({"dex": {"connectors": {"microsoft": {"id": ""}}}}, "connectors.microsoft.id"),
+    ({"dex": {"connectors": {"microsoft": {"id": "Bad"}}}}, "connectors.microsoft.id"),
+    ({"dex": {"connectors": {"microsoft": {"id": "-x"}}}}, "connectors.microsoft.id"),
+    ({"dex": {"connectors": {"microsoft": {"id": "a_b"}}}}, "connectors.microsoft.id"),
+    ({"dex": {"connectors": {"microsoft": {"id": "a" * 33}}}}, "connectors.microsoft.id"),
+    ({"dex": {"connectors": {"microsoft": {"name": ""}}}}, "connectors.microsoft.name"),
+    ({"dex": {"connectors": {"microsoft": {"clientID": ""}}}}, "connectors.microsoft.clientID"),
+    ({"dex": {"connectors": {"microsoft": {"clientID": "bad client"}}}}, "connectors.microsoft.clientID"),
+] + [
+    ({"dex": {"connectors": {"microsoft": {"tenant": t}}}}, "tenant")
+    for t in ("", "common", "organizations", "consumers", "not-a-guid",
+              "00000000-0000-4000-8000-00000000000g")
+] + [
+    ({"dex": {k: v}}, "dex.%s must be a positive whole number" % k)
+    for k in ("runAsUser", "runAsGroup")
+    for v in (0, -1, "1001", 1.5, True, [1])
+] + [
+    ({"dex": {"resources": {"requests": []}}}, "dex.resources.requests is required"),
+    ({"dex": {"resources": {"limits": {"cpu": "200m", "memory": "128Mi",
+                                       "ephemeral-storage": ""}}}},
+     "dex.resources.limits.ephemeral-storage is required"),
+    ({"dex": {"resources": {"requests": {"cpu": "", "memory": "64Mi",
+                                         "ephemeral-storage": "16Mi"}}}},
+     "dex.resources.requests.cpu is required"),
+]
+for values, needle in dex_refusals:
+    rc, _, err = render(values)
+    check(rc != 0 and needle in err,
+          "refused (dex guard: %s): %s" % (needle, json.dumps(values)))
+
 # ---- names written into Traefik rules: hosts and plugin prefixes ------------------------
 names = ok_render({"artifactsHost": "a1.example-2.org", "artifactsExtraHosts": ["b.example.com", "192.0.2.10"],
                    "plugins": [dict(PLUGIN[0], pathPrefix="/_canvas/v2/"),
@@ -316,7 +627,8 @@ for bucket in ("team-reports.v2", "abc", "a" * 63, "1artifacts9"):
     out = ok_render({"minio": {"bucket": bucket}})
     rules = [m for _p, m, _s in routing.routes(out)]
     check(len(rules) >= 3 and all("PathPrefix(`/%s" % bucket in m for m in rules
-                                       if "PathPrefix(`/_" not in m and "oauth2" not in m),
+                                       if "PathPrefix(`/_" not in m and "oauth2" not in m
+                                       and "/dex/" not in m),
           "set: minio.bucket %s is accepted and lands in every bucket rule" % bucket[:20])
     check(gate_env(documents(out)[("Deployment", "artifact-gate")]).get("GATE_BUCKET") == bucket,
           "set: minio.bucket %s reaches the gate's GATE_BUCKET" % bucket[:20])

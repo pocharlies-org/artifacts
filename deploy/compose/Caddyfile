@@ -9,9 +9,13 @@
 #   3. artifact GET/HEAD           -> forwardAuth to the gate's decision listener, then MinIO
 #                                     with the gate's SigV4 headers (no anonymous read off pub/)
 #   4. /_gate/* except auth, pub-auth, healthz and plugin/ -> gate (those answer 404 here)
-#   5. /oauth2/ browser endpoints  -> oauth2-proxy, ALLOW-LIST only: sign_in, start, callback,
+#   5. /dex/ browser endpoints     -> Dex broker (dex-idp:5556, the shared namespace),
+#                                     ALLOW-LIST only: auth, auth/<microsoft|google>, callback,
+#                                     static/<file>, theme/<file>; GET/HEAD only; any other /dex
+#                                     path (token, keys, .well-known, userinfo, healthz...) -> 404
+#   6. /oauth2/ browser endpoints  -> oauth2-proxy, ALLOW-LIST only: sign_in, start, callback,
 #                                     sign_out, static/<file>; any other /oauth2 path -> 404
-#   6. plugin routes               -> plugin services (env ARTIFACTS_CADDY_PLUGINS, see below)
+#   7. plugin routes               -> plugin services (env ARTIFACTS_CADDY_PLUGINS, see below)
 {
 	admin off
 }
@@ -134,6 +138,19 @@
 	}
 	handle @gateapi {
 		reverse_proxy gate:8080
+	}
+
+	# Dex login broker: ALLOW-LIST of its browser endpoints, GET/HEAD only (the chart's
+	# artifacts-routes Dex rule, dev twin). Operational Dex paths (/dex/token, /dex/keys,
+	# /dex/.well-known/openid-configuration, /dex/userinfo, /dex/healthz, /dex/metrics,
+	# /dex/approval, /dex/) are never routed here and fall to the final 404.
+	@dexbrowser {
+		method GET HEAD
+		path_regexp `^/dex/(auth|auth/(microsoft|google)|callback|static/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+|theme/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+)$`
+		vars_regexp {http.request.orig_uri} `^/dex/(auth|auth/(microsoft|google)|callback|static/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+|theme/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+)([?].*)?$`
+	}
+	handle @dexbrowser {
+		reverse_proxy dex-idp:5556
 	}
 
 	# oauth2-proxy: ALLOW-LIST of its browser endpoints. It runs with --upstream=static://202

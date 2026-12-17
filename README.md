@@ -21,14 +21,35 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
                      ├── POST /artifacts/** ──> gate :8080  (request-access, approve, deny)
                      ├── /_gate/** (except auth, healthz, plugin/) ──> gate :8080
                      ├── /oauth2/{sign_in,start,callback,sign_out,static/*} ──> oauth2-proxy (allow-list; rest 404)
-                     └── /_<plugin>/** ──> plugin service        (plugin → gate :8081 /_gate/plugin/authz)
+                     ├── /dex/{auth,auth/<id>,callback,static/*,theme/*} ──> Dex login broker :5556
+                     │        (browser allow-list on both faces, GET/HEAD; operational paths internal only)
+                     ├── /_<plugin>/** ──> plugin service        (plugin → gate :8081 /_gate/plugin/authz)
+                     └── in-cluster: oauth2-proxy ──> Dex issuer https://<artifactsHost>/dex
+                              (discovery/keys/token/userinfo via internal-only dex-internal-routes)
 ```
 
-- **Identity**: oauth2-proxy in front of your OIDC provider. The gate authenticates by
-  calling the proxy's `/auth` with the visitor's cookie and never trusts client-supplied
-  `X-Auth-Request-*` headers. A `Bearer` id_token is passed on too, but it counts only where
-  oauth2-proxy runs with `--skip-jwt-bearer-tokens`: the compose stack (its e2e reads with a
-  Dex id_token), never the chart, which refuses that flag.
+- **Identity**: oauth2-proxy signs visitors in through the **Dex login broker** on the same
+  host (issuer `https://<artifactsHost>/dex` and connector callback
+  `https://<artifactsHost>/dex/callback`, both derived from `artifactsHost`; no new hostname
+  or certificate). Dex brokers a Microsoft connector (fixed single-tenant directory GUID,
+  `groupNameFormat: id`) and, when `googleDomains` is non-empty, one Google connector
+  (`hostedDomains` = that exact list, no groups/service account). The gate authenticates by
+  calling oauth2-proxy's `/auth` with the visitor's cookie and never trusts client-supplied
+  `X-Auth-Request-*` headers. It derives the provider and verified email only from that 202
+  answer: the `Authorization: Bearer <id_token>` payload's
+  `federated_claims.connector_id`, mapped through the closed connector map
+  (`GATE_DEX_CONNECTOR_MICROSOFT` / `GATE_DEX_CONNECTOR_GOOGLE`), its `email` ASCII-equal to
+  `X-Auth-Request-Email`, `email_verified` true, a valid ASCII address and a domain in that
+  provider's configured list (`GATE_MICROSOFT_DOMAINS`, `GATE_GOOGLE_DOMAINS`). Anything
+  missing, unknown, mismatched or malformed fails closed (uniform 403, reason code in the
+  gate log); it never defaults to Microsoft, and no visitor header or ACL entry sets the
+  provider. A Microsoft session's identity is the ASCII-lowercased verified email (the Entra
+  UPN; every existing `.acl.json` entry keeps matching). A Google session's identity is
+  exactly `google:<ascii-lowercased-verified-email>`, which never matches a bare UPN,
+  `owner`, `groups`, `pub/` or a `g/<slug>/` artifact. A `Bearer` id_token is passed on too,
+  but it counts only where oauth2-proxy runs with `--skip-jwt-bearer-tokens`: the compose
+  stack (its e2e reads with a broker id_token obtained through the test flow), never the
+  chart, which refuses that flag.
 - **Authorization**: one `decide()` in `gate/gate.py` — one ACL file per artifact, at its
   root: `u/<run>/.acl.json`, `g/<slug>/<run>/.acl.json` (`owner`, `users`, `groups`,
   `expires`; an ACL whose `owner` is set but not a string, whose `users` or `groups` is
@@ -136,20 +157,30 @@ git clone https://github.com/pocharlies-org/artifacts.git && cd artifacts
 cd deploy/compose
 python3 -m venv .venv && .venv/bin/pip install markdown   # publisher renders .md inputs
 export PATH="$PWD/.venv/bin:$PATH"   # (a plain `pip install` works too; e2e.sh does this itself)
-docker compose up -d          # MinIO + Dex (test user) + oauth2-proxy + gate + Caddy
+docker compose up -d          # MinIO + Dex broker + dex-idp test upstream + oauth2-proxy + gate + Caddy
 docker compose up bootstrap   # bucket, ILM rules, anonymous pub/ policy, gate S3 users
 ./e2e.sh                      # publishes with the real CLI, checks reads and negatives
 ```
 
 Then open <http://127.0.0.1:8080/artifacts/pub/<run>/index.html> — anonymous `pub/`
-reads work; gated reads (`/artifacts/u/...`) redirect to Dex login. `pub/` is served straight
+reads work; gated reads (`/artifacts/u/...`) redirect to the login. `pub/` is served straight
 from MinIO by default; `ARTIFACTS_PUB_MODE=gate docker compose up -d` sends every `pub/` read
 to the gate's anonymous decision first (the chart's `artifactsGate.anonymousPubThroughGate`),
-and `./e2e.sh` then also checks that path. Dex has three static
-dev users: `test@example.com` / `test-password`, `test2@example.com` / `test2-password` and
+and `./e2e.sh` then also checks that path.
+The compose stack runs Dex as the login broker on the production path (memory storage, no
+password DB, no local connector, one static client for oauth2-proxy, `skipApprovalScreen: true`,
+two connectors with ids `microsoft` and `google`, so the chooser page offers a Microsoft link
+and a Google link). The connectors point at `dex-idp`, a second Dex instance (same
+`dexidp/dex:v2.41.1` image) with a local password DB and three example users:
+`test@example.com` / `test-password`, `test2@example.com` / `test2-password` and
 `test3@example.com` / `test3-password` (the extra two let plugins test sharing and refusals),
 with the display names *Test One*, *Test Two* and *Test Three* (the id_token `name` claim that
-the plugin authz answer carries as `user.name`; the ACLs use the e-mails).
+the plugin authz answer carries as `user.name`; the ACLs use the e-mails). The broker
+publishes `127.0.0.1:5556` and the test upstream `127.0.0.1:5557` (both loopback only); the
+gate maps the connector ids through `GATE_DEX_CONNECTOR_MICROSOFT=microsoft` and
+`GATE_DEX_CONNECTOR_GOOGLE=google` and enforces the reserved example domains in
+`GATE_MICROSOFT_DOMAINS` / `GATE_GOOGLE_DOMAINS`. The chart's real `microsoft`/`google`
+connector types are proven by `helm template` in the chart tests.
 Publish your own:
 
 ```bash
@@ -201,14 +232,33 @@ docker compose up -d --build --wait     # core + canvas (bootstrap included)
 ```bash
 helm upgrade --install artifacts ./helm/artifacts \
   --namespace sso --create-namespace \
-  --set oidcIssuer=https://login.microsoftonline.com/<tenant-id>/v2.0 \
-  --set artifactsHost=artifacts.example.com
+  --set artifactsHost=artifacts.example.com \
+  --set 'oauth2Proxy.emailDomains={example.com}' \
+  --set 'googleDomains={example.com,example.org}' \
+  --set dex.image=registry.example.com/dexidp/dex:v2.41.1@sha256:<64-hex-digest> \
+  --set dex.staticClientID=<static-client-id> \
+  --set dex.secretStore.name=<secret-store-name> \
+  --set dex.secrets.microsoftClientSecretItem=<item-name> \
+  --set dex.secrets.googleClientSecretItem=<item-name> \
+  --set dex.secrets.staticClientSecretItem=<item-name> \
+  --set dex.connectors.microsoft.tenant=<single-tenant-guid> \
+  --set dex.connectors.microsoft.clientID=<client-id> \
+  --set dex.connectors.google.clientID=<google-client-id> \
+  --set dex.runAsUser=<uid> --set dex.runAsGroup=<gid>
 ```
 
 Prerequisites and what the chart does:
 
-- An oauth2-proxy secret (`OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `COOKIE_SECRET`) in
-  the `.Values.secretName` secret, and MinIO root credentials in
+- The oauth2-proxy secret (`.Values.secretName`, keys `client-id`, `client-secret`,
+  `cookie-secret`; the client id/secret are the Dex static client) and the Dex secrets: the
+  chart renders ExternalSecret `dex-secrets` from your secret store (`dex.secretStore.kind`
+  default `ClusterSecretStore`, `.name` required), mapping the Microsoft connector client
+  secret, the static client secret and (only when `googleDomains` is non-empty) the Google
+  connector client secret from the item names in `dex.secrets.*Item`. No secret value goes in
+  values or git: `dex-secrets` renders the whole Dex `config.yaml` (with `{{ .microsoft_client_secret }}`,
+  `{{ .google_client_secret }}`, `{{ .static_client_secret }}` substituted by External
+  Secrets) as its single key, mounted as a read-only directory at `/etc/dex` (`defaultMode:
+  0400`, no `subPath`, no env/`secretKeyRef`). MinIO root credentials are in
   `.Values.bootstrap.adminSecretName`.
 - The gate code ships in one of two ways (`gate.bakedImage`):
   - **ConfigMap** (default): a stock Python image plus the code mounted from a ConfigMap
@@ -234,11 +284,19 @@ Prerequisites and what the chart does:
 - Namespaces: the gate, the login proxy and the middlewares go to `namespaces.sso`; the
   routes and the bootstrap Job go to `minio.namespace`. Set both to the same value to run
   everything in one namespace (CI checks that such a render has no cross-namespace reference).
-- Who may sign in: by default any account your issuer signs in gets a session
-  (`--email-domain=*`) and the artifact ACLs decide what it reads. List your domains in
-  `oauth2Proxy.emailDomains` to refuse every other account at login; to admit only members
-  of some groups, add one `--allowed-group=<id>` per group to `oauth2Proxy.extraArgs` (the
-  only flag it accepts).
+- Who may sign in: oauth2-proxy gets one `--email-domain` per entry of the deduplicated
+  union of `oauth2Proxy.emailDomains` and `googleDomains` (`--email-domain=*` is never
+  rendered, and an empty union is refused). The gate enforces the same lists per provider
+  through `GATE_MICROSOFT_DOMAINS` (from `oauth2Proxy.emailDomains`) and `GATE_GOOGLE_DOMAINS`
+  (from `googleDomains`), and gets the closed connector map from `dex.connectors.*.id`. To
+  admit only members of some groups, add one `--allowed-group=<id>` per group to
+  `oauth2Proxy.extraArgs` (the only flag it accepts). `oidcIssuer` is removed and refused:
+  the issuer is always the Dex broker at `https://<artifactsHost>/dex`. Dex browser endpoints
+  (`/dex/auth`, `/dex/auth/<connector id>`, `/dex/callback`, `/dex/static/*`, `/dex/theme/*`)
+  are routed GET/HEAD only on both faces; the operational endpoints (`/dex/.well-known/
+  openid-configuration`, `/dex/keys`, `/dex/token`, `/dex/userinfo`) live in the
+  internal-only IngressRoute `dex-internal-routes` (dropped from the public render, 404
+  publicly).
 - A Traefik that only watches one ingress class: put the class on every route with
   `ingressRouteAnnotations` (`kubernetes.io/ingress.class: <class>`).
 
@@ -365,6 +423,10 @@ Everything is environment-driven; nothing is hardcoded.
 | `GATE_DEFAULT_VIEW_PREFIX` | empty (off) | route prefix of the default plugin view (docs/plugins.md §6), e.g. `/_canvas/`: `^/_[a-z0-9_-]+(/[a-z0-9_-]+)*/$`, never `/_gate/`, `/_plugins/` or `/oauth2-artifacts/`; with it set, `PUBLIC_HOST` must be a lowercase host name with an optional port (the gate refuses to start otherwise) |
 | `GATE_DEFAULT_VIEW_HEALTH_URL` | empty | the default view's plugin health URL, required with `GATE_DEFAULT_VIEW_PREFIX` and refused without it: exactly `http://<DNS name>:<port><prefix>healthz` (no IP literal, no userinfo, no query); probed every 5 s from start, and the gate redirects only while its last answer, under 15 s old, was 2xx (docs/plugins.md §6) |
 | `GATE_PUBLIC_SCHEME` | `https` | scheme of the default view's redirect: `https` or `http` (a plain-HTTP local stack only) |
+| `GATE_MICROSOFT_DOMAINS` | `oauth2Proxy.emailDomains` joined | comma-separated lowercase domains allowed for Microsoft sessions; empty refuses every Microsoft session; rendered by the chart from `oauth2Proxy.emailDomains` |
+| `GATE_GOOGLE_DOMAINS` | `googleDomains` joined | comma-separated lowercase exact domains allowed for Google sessions; empty/unset disables Google identities; malformed, empty item, wildcard or non-domain stops the gate at startup; rendered from `googleDomains` |
+| `GATE_DEX_CONNECTOR_MICROSOFT` | `dex.connectors.microsoft.id` | connector id mapped to provider `microsoft` (`^[a-z0-9][a-z0-9-]{0,31}$`, distinct); a missing/unknown connector never defaults to Microsoft |
+| `GATE_DEX_CONNECTOR_GOOGLE` | `dex.connectors.google.id` (only when Google enabled) | connector id mapped to provider `google`; rendered only when `googleDomains` is non-empty |
 
 ### Publisher CLI (`cli/publish.sh`)
 
@@ -383,11 +445,15 @@ Everything is environment-driven; nothing is hardcoded.
 
 ### Helm (`helm/artifacts/values.yaml`)
 
-`oidcIssuer`, `secretName`, `artifactsHost` / `artifactsExtraHosts`, `publicExposure`
+`secretName`, `artifactsHost` / `artifactsExtraHosts`, `publicExposure`
 (must be `true` only for real public hosts), `artifactsGate.anonymousPubEnabled`
-(chart refuses `true` together with `publicExposure`), `minio.*`, `gate.*`,
-`bootstrap.*`, and `plugins: []` — see `docs/plugins.md`. `gate.s3SecretName` /
-`gate.readS3SecretName` name the gate user and the read-signing user secrets.
+(chart refuses `true` together with `publicExposure`), `googleDomains`, `dex.*`, `minio.*`,
+`gate.*`, `bootstrap.*`, and `plugins: []` — see `docs/plugins.md`. `gate.s3SecretName` /
+`gate.readS3SecretName` name the gate user and the read-signing user secrets. `oidcIssuer` is
+removed: the login issuer is always the Dex broker derived from `artifactsHost`
+(`https://<artifactsHost>/dex`, connector callback `https://<artifactsHost>/dex/callback`,
+static client callback `https://<artifactsHost>/oauth2-artifacts/callback`), and the chart
+refuses to render if the old key is still set.
 `gate.bakedImage` (default `false`) switches from the ConfigMap mode (`gate.image` + ConfigMap
 `artifact-gate-code`) to the gate image `gate.bakedImageRepository@gate.bakedImageDigest`
 (see [Gate image](#gate-image)). Plugin
@@ -404,10 +470,29 @@ the chart refuses anything else.
 | `plugins[].defaultView` | `false` | a boolean, `true` on at most one plugin: the gate redirects a signed-in visitor's top-level navigation to an HTML artifact to that plugin's page for it while the plugin answers `GET <prefix>healthz`, `?raw=1` keeps the plain page (docs/plugins.md §6); renders the gate's `GATE_DEFAULT_VIEW_PREFIX` and `GATE_DEFAULT_VIEW_HEALTH_URL` (`http://<service>.<namespace>.svc.cluster.local:<port><pathPrefix>healthz`, from the same entry), nothing when absent or `false` |
 | `gate.trustForwardHeader` | `false` | `trustForwardHeader` of the `gate-auth` forwardAuth middleware; `false` makes Traefik set the `X-Forwarded-*` headers the gate decides on from the request itself |
 | `artifactsGate.anonymousPubThroughGate` | `false` | with `artifactsGate.anonymousPubEnabled`: `false` serves `pub/` straight from MinIO (rule 2, `.acl.json` and listings kept off it); `true` makes rule 2 ask the gate's anonymous decision first (middleware `gate-pub-auth`, `/_gate/pub-auth`, `trustForwardHeader` always `false`), so a missing key, a key with an ACL, a listing and an `.acl.json` get the gate's one `404` page and never MinIO's error. `gate-pub-auth` is rendered whenever anonymous `pub/` is on, so turning this on changes routes only; the chart refuses `true` without anonymous `pub/` |
-| `oauth2Proxy.emailDomains` | `[]` | one `--email-domain` per entry; empty renders `--email-domain=*`; an entry `*` is refused |
+| `oauth2Proxy.emailDomains` | `[example.com]` (example) | one `--email-domain` per entry of the deduplicated union with `googleDomains`; `--email-domain=*` is never rendered and an empty union is refused; an entry `*` is refused; also `GATE_MICROSOFT_DOMAINS` |
+| `googleDomains` | `[]` | lowercase exact Google domains allowed to sign in through Dex (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`, no wildcard, duplicates removed). Empty (default) disables the Google connector and every Google identity; non-empty renders the Google connector with `hostedDomains` = this list, adds the domains to the `--email-domain` union and renders `GATE_GOOGLE_DOMAINS` + `GATE_DEX_CONNECTOR_GOOGLE` |
+| `dex.image` | example digest-pinned `dexidp/dex:v2.41.1` | required; refused without `@sha256:<64 lowercase hex>` (no tag-only or floating image) |
+| `dex.connectors.microsoft.id` / `.name` / `.tenant` / `.clientID` | `microsoft` / `Microsoft` / example GUID / example id | Microsoft connector: id `^[a-z0-9][a-z0-9-]{0,31}$` required and distinct from the Google id; name displayed; `tenant` a fixed single-tenant directory GUID (`common`, `organizations`, `consumers` refused); `groupNameFormat: id` hard-coded; no `emailToLowercase`; `promptType: select_account`; no explicit scopes |
+| `dex.connectors.google.id` / `.name` / `.clientID` | `google` / `Google` / example id | required only when `googleDomains` is non-empty: one Google connector with `hostedDomains` = `googleDomains`, derived callback redirect URI, no groups/service account/`domainToAdminEmail`, no `promptType`, no explicit scopes |
+| `dex.staticClientID` | example id | required; the single static client (oauth2-proxy) whose redirect URI is `https://<artifactsHost>/oauth2-artifacts/callback` and whose secret comes from `dex.secrets.staticClientSecretItem` |
+| `dex.secretStore.kind` / `.name` | `ClusterSecretStore` / example name | kind is `ClusterSecretStore` (default) or `SecretStore`; name required |
+| `dex.secrets.microsoftClientSecretItem` / `.staticClientSecretItem` / `.googleClientSecretItem` | example item names | secret store item names only (never values); Microsoft and static required, Google required only when `googleDomains` is non-empty; mapped to template keys `microsoft_client_secret` / `static_client_secret` / `google_client_secret` in the ExternalSecret `dex-secrets` (`creationPolicy: Owner`, `mergePolicy: Replace`, label `velero.io/exclude-from-backup: "true"`, single `config.yaml` key) |
+| `dex.runAsUser` / `dex.runAsGroup` | `1001` / `1001` (example) | required whole numbers > 0 (from the pinned image config); explicit non-root `runAsUser`/`runAsGroup` (and `fsGroup`) of the Dex pod |
+| `dex.resources` | example requests/limits | required `requests` and `limits` with `cpu`, `memory` and `ephemeral-storage`; applied to the Dex Deployment alongside the pod hardening (`automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, no privilege escalation, drop ALL, seccomp `RuntimeDefault`, internal `/dex/healthz` probes only, directory Secret mount `/etc/dex` mode `0400`, no `subPath`/env/ConfigMap) |
 | `oauth2Proxy.trustedProxyIPs` | `[]` | one `--trusted-proxy-ip` per IP or CIDR (proxies allowed to set `X-Forwarded-*`); the flag exists from oauth2-proxy v7.15.2 (v7.15.5 or newer recommended; the example `image` is v7.15.6), so keep `image` at such a release |
 | `oauth2Proxy.extraArgs` | `[]` | only `--allowed-group=<id>` (non-empty id, one entry per group), appended last; any other flag is refused (`--email-domain` and `--trusted-proxy-ip` have their own values) |
 | `gate.resources`, `oauth2Proxy.resources`, `bootstrap.resources` | today's requests and limits | container resources; add `ephemeral-storage` under `requests` and `limits` to bound local disk |
+
+The chart's Dex broker runs one replica (`strategy: Recreate`), `storage: memory`,
+`enablePasswordDB: false`, no local connector or `staticPasswords`, `grantTypes:
+[authorization_code]`/`responseTypes: [code]`, `skipApprovalScreen: true`, `expiry: {idTokens:
+24h, authRequests: 1h, signingKeys: 6h}`, `web.http: "0.0.0.0:5556"` and no debug/pprof,
+metrics or gRPC listener. The Dex browser rule has priority 350 (GET/HEAD only) on the
+artifacts host and renders for both faces; `dex-internal-routes` (priority 350, no method
+restriction, `/dex/.well-known/openid-configuration`, `/dex/keys`, `/dex/token`,
+`/dex/userinfo`) is internal only and is not in the public render. The oauth2-proxy cookie and
+session flags are unchanged.
 
 The `artifacts-csp` middleware sends `Content-Security-Policy: sandbox allow-scripts allow-downloads`,
 `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every artifact read
@@ -460,6 +545,17 @@ popups and no top navigation.
   control characters in any logged value are written as escapes (no forged lines). The
   approve link of a visitor without a session still passes through oauth2-proxy's sign-in as
   `rd=`, so keep oauth2-proxy's request log as private as the gate's.
+- **Dex login broker**: only the Dex browser endpoints (`/dex/auth`, `/dex/auth/<configured
+  id>`, `/dex/callback`, `/dex/static/*`, `/dex/theme/*`, GET/HEAD) are routed on the artifacts
+  host; `/dex/.well-known/openid-configuration`, `/dex/keys`, `/dex/token`, `/dex/userinfo`,
+  `/dex/healthz`, `/dex/metrics`, `/dex/approval` and everything else under `/dex/` are never
+  public (they exist only in the internal-only `dex-internal-routes`, dropped from the public
+  render). Dex runs with memory storage, one replica `Recreate`, no password DB/local
+  connector/`staticPasswords`, one static client and no debug/metrics/gRPC; its three secrets
+  live only in the `dex-secrets` Secret mounted read-only as a directory (`defaultMode: 0400`,
+  no `subPath`, no env/`secretKeyRef`). The domain lists and closed connector-id map are
+  validated configuration: an empty list disables its provider, a malformed value stops the
+  gate at startup, and `googleDomains` has no domain baked into the chart.
 - **Forwarded headers**: `gate-auth` renders `trustForwardHeader: false` by default, so the
   method, host and URI the gate authorizes are the ones Traefik received, never a client's
   `X-Forwarded-Uri`. The login proxy runs with `--reverse-proxy=true`; list your ingress
@@ -483,7 +579,7 @@ python3 -I -m unittest discover -s tests -p 'e2e_*.py' # e2e vs fake MinIO + fak
 helm lint helm/artifacts && helm template t helm/artifacts -f helm/artifacts/values.yaml
 helm template t helm/artifacts -f helm/artifacts/values.yaml | python3 -I tests/check_oauth2_routes.py
 python3 -I tests/check_gate_modes.py                   # chart: ConfigMap mode vs gate image mode
-python3 -I tests/check_chart_values.py                 # chart: annotations, forwardAuth trust, login flags, headers, resources
+python3 -I tests/check_chart_values.py                 # chart: annotations, forwardAuth trust, Dex broker, login flags, headers, resources
 python3 -I tests/check_single_namespace.py             # chart: one namespace for every object
 python3 -I tests/check_gate_policy.py                  # chart + compose: gate writes only root ACLs
 docker build -f gate/Dockerfile -t artifacts-gate:dev . && tests/gate_image_smoke.sh artifacts-gate:dev
@@ -495,10 +591,10 @@ cd deploy/compose && docker compose up -d && docker compose up bootstrap && ./e2
 ```
 gate/gate.py          the gate (single stdlib-only file, two listeners)
 gate/Dockerfile       the gate image (digest-pinned base, non-root, read-only root filesystem)
-helm/artifacts/       chart: gate + oauth2-proxy + routes + plugin routes + bootstrap Job
+helm/artifacts/       chart: Dex login broker + gate + oauth2-proxy + routes + plugin routes + bootstrap Job
 cli/                  publisher (publish.sh + render.py)
 mcp/                  MCP server (server.py + artifacts_lib.py)
-deploy/compose/       local dev stack (MinIO + Dex + oauth2-proxy + gate + Caddy) + e2e.sh
+deploy/compose/       local dev stack (MinIO + Dex broker + dex-idp test upstream + oauth2-proxy + gate + Caddy) + e2e.sh
 tests/                unit + e2e suites
 docs/plugins.md       the plugin contract
 .github/workflows/    ci.yml (tests, chart checks, image smoke test), publish.yml (gate image, main only)

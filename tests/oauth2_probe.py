@@ -1,4 +1,5 @@
-"""Raw-socket probe of oauth2-proxy's surface through the compose stack's Caddy (e2e.sh).
+"""Raw-socket probe of oauth2-proxy and the Dex broker through the compose stack's Caddy
+(e2e.sh).
 
 oauth2-proxy runs with --upstream=static://202 and --set-authorization-header: any path its
 router does not claim answers 202 + `Authorization: Bearer <id_token>`. The front proxy must
@@ -9,20 +10,37 @@ socket (no client-side normalization) with a valid Bearer id_token.
                            header, status 400 or 404; browser endpoints: reach oauth2-proxy
                            (not Caddy's bare 404) and leak no identity header either.
                            The id_token comes from env OAUTH2_PROBE_TOKEN (not argv).
-  login <user> <password> <gated-url> <expect>
-                           browser login, no Bearer: gated read -> 302 sign_in -> Dex login
-                           form -> approval -> callback (session cookie) -> gated read 200
-                           whose body holds <expect>.
-Prints PASS:/FAIL: lines; exits 1 on any FAIL. Stdlib only: python3 -I tests/oauth2_probe.py
+  chooser <gated-url>      anonymous gated GET answers 302 to the login; following the
+                           redirects reaches the Dex chooser page whose HTML links the
+                           microsoft and google connectors.
+  login <connector> <user> <password> <gated-url> <expect>
+                           browser login, no Bearer: gated read -> 302 sign_in -> Dex chooser
+                           -> connector link -> upstream login form -> callback (session
+                           cookie) -> gated read 200 whose body holds <expect>.
+  token <connector> <user> <password> <client-id> <client-secret> <redirect-uri>
+                           obtains a broker id_token through the same chooser/connector flow
+                           (authorization code, scope ... federated:id), checks its connector
+                           and email claims, and prints ONLY the id_token on stdout.
+Prints PASS:/FAIL: lines (except `token`, which prints the token); exits 1 on any FAIL.
+Stdlib only: python3 -I tests/oauth2_probe.py
 """
+import base64
 import html
+import json
 import os
 import re
 import socket
 import sys
+import urllib.error
 import urllib.parse
+import urllib.request
 
 HOST_HEADER = b"127.0.0.1:8080"
+# compose stack endpoints (deploy/compose): broker Dex issuer and redirect (see
+# deploy/compose/config/dex-config.yaml and docker-compose.yml)
+BROKER_ISSUER = "http://127.0.0.1:5556/dex"
+BROKER_TOKEN_URL = BROKER_ISSUER + "/token"
+CONNECTORS = ("microsoft", "google")
 
 # every spelling that must never be answered by oauth2-proxy's catch-all (202 + id_token)
 BLOCKED = [
@@ -126,7 +144,7 @@ def probe(hostport):
     return fail
 
 
-# ---- browser login (no Bearer): cookies by host, redirects followed by hand --------------
+# ---- browser flow (no Bearer): cookies by host, redirects followed by hand --------------
 class Browser:
     def __init__(self):
         self.jar = {}   # host:port -> {name: value}
@@ -207,18 +225,67 @@ def form(body, base):
     return action, fields
 
 
-def login(user, password, gated, expect):
+def connector_links(body, base):
+    """{'microsoft': url, 'google': url} from the Dex chooser HTML (relative or absolute
+    links to /dex/auth/<connector id>?req=...)."""
+    links = {}
+    for m in re.finditer(r'<a[^>]*href="([^"]*)"', body, re.I):
+        full = urllib.parse.urljoin(base, html.unescape(m.group(1)))
+        path = urllib.parse.urlsplit(full).path
+        cm = re.fullmatch(r"/dex/auth/([a-z0-9][a-z0-9-]{0,31})", path)
+        if cm:
+            links.setdefault(cm.group(1), full)
+    return links
+
+
+def chooser(gated):
+    b, trail = Browser(), []
+    st, loc, _ = b.req("GET", gated)
+    if st != 302:
+        print("FAIL: chooser: anonymous gated read answered %d, expected 302" % st)
+        return 1
+    if not loc or "/oauth2/sign_in" not in loc:
+        print("FAIL: chooser: 302 Location %r does not point to the login" % (loc,))
+        return 1
+    print("PASS: chooser: anonymous gated read answers 302 to the login")
+    st, url, body = b.follow("GET", gated, trail=trail)
+    if st != 200:
+        print("FAIL: chooser: following redirects ended %d at %s" % (st, url))
+        return 1
+    links = connector_links(body, url)
+    fail = 0
+    for c in CONNECTORS:
+        if c in links:
+            print("PASS: chooser: login page HTML offers the %s connector link" % c)
+        else:
+            print("FAIL: chooser: login page at %s has no %s connector link (found %s)"
+                  % (url, c, sorted(links)))
+            fail = 1
+    for line in trail:
+        print("  chooser| " + line)
+    return fail
+
+
+def login(connector, user, password, gated, expect):
     b, trail, fail = Browser(), [], 0
     st = b.req("GET", gated)[0]
     if st != 302:
         print("FAIL: login: anonymous gated read answered %d, expected 302" % st)
         return 1
     st, url, body = b.follow("GET", gated, trail=trail)
-    # Dex: password-DB login form (one connector, so no connector picker)
+    links = connector_links(body, url)
+    if links:
+        if connector not in links:
+            print("FAIL: login: chooser at %s offers %s, not %r" % (url, sorted(links), connector))
+            return 1
+        if all(c in links for c in CONNECTORS):
+            print("PASS: login: chooser page offers the microsoft and google connector links")
+        st, url, body = b.follow("GET", links[connector], trail=trail)
+    # upstream test Dex: password-DB login form
     if 'name="password"' not in body:
-        print("FAIL: login: no Dex login form after sign_in (%d at %s)" % (st, url))
+        print("FAIL: login: no Dex login form after connector %s (%d at %s)" % (connector, st, url))
         return 1
-    print("PASS: login: sign_in redirected to the IdP login form")
+    print("PASS: login: sign_in redirected to the IdP login form via the %s connector" % connector)
     action, fields = form(body, url)
     fields.update({"login": user, "password": password})
     st, url, body = b.follow("POST", action, fields, trail=trail)
@@ -241,11 +308,96 @@ def login(user, password, gated, expect):
     return fail
 
 
+def jwt_payload(token):
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("id_token is not a 3-segment JWT")
+    seg = parts[1]
+    seg += "=" * (-len(seg) % 4)
+    return json.loads(base64.urlsafe_b64decode(seg.encode()).decode("utf-8"))
+
+
+def follow_capture(b, method, url, data, redirect_uri):
+    """Follow redirects until the Location is redirect_uri; return the `code` query value."""
+    want = urllib.parse.urlsplit(redirect_uri)
+    for _ in range(20):
+        st, loc, _ = b.req(method, url, data)
+        if st in (301, 302, 303, 307) and loc:
+            lu = urllib.parse.urlsplit(loc)
+            if lu.netloc == want.netloc and lu.path == want.path:
+                q = urllib.parse.parse_qs(lu.query)
+                if "code" in q:
+                    return q["code"][0]
+                raise RuntimeError("callback %s has no code" % loc)
+            method, url, data = "GET", loc, None
+            continue
+        raise RuntimeError("expected redirect to %s, got %d at %s" % (redirect_uri, st, url))
+    raise RuntimeError("too many redirects")
+
+
+def token(connector, user, password, client_id, client_secret, redirect_uri):
+    try:
+        b = Browser()
+        q = urllib.parse.urlencode({
+            "client_id": client_id, "redirect_uri": redirect_uri,
+            "response_type": "code", "scope": "openid email profile groups federated:id",
+            "state": "probe-token", "nonce": "probe-token"})
+        auth_url = BROKER_ISSUER + "/auth?" + q
+        st, loc, body = b.req("GET", auth_url)
+        url = auth_url
+        if st in (301, 302, 303, 307) and loc:
+            st, url, body = b.follow("GET", loc)
+        links = connector_links(body, url)
+        if connector not in links:
+            raise RuntimeError("connector %r not offered by the chooser at %s (found %s)"
+                               % (connector, url, sorted(links)))
+        st, url, body = b.follow("GET", links[connector])
+        if 'name="password"' not in body:
+            raise RuntimeError("no upstream login form after connector %s (%d at %s)"
+                               % (connector, st, url))
+        action, fields = form(body, url)
+        fields.update({"login": user, "password": password})
+        code = follow_capture(b, "POST", action, fields, redirect_uri)
+        data = urllib.parse.urlencode({
+            "grant_type": "authorization_code", "code": code,
+            "redirect_uri": redirect_uri, "client_id": client_id,
+            "client_secret": client_secret}).encode()
+        req = urllib.request.Request(BROKER_TOKEN_URL, data=data, headers={
+            "Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            out = json.loads(r.read().decode("utf-8"))
+        id_token = out.get("id_token")
+        if not id_token:
+            raise RuntimeError("token endpoint returned no id_token: %s" % sorted(out))
+        claims = jwt_payload(id_token)
+        fc = claims.get("federated_claims") or {}
+        if fc.get("connector_id") != connector:
+            raise RuntimeError("id_token federated_claims.connector_id %r != %r"
+                               % (fc.get("connector_id"), connector))
+        if str(claims.get("email", "")).lower() != user.lower():
+            raise RuntimeError("id_token email %r != %r" % (claims.get("email"), user))
+        if claims.get("email_verified") is not True:
+            raise RuntimeError("id_token email_verified is not true: %r"
+                               % (claims.get("email_verified"),))
+        return id_token
+    except Exception as exc:  # noqa: BLE001 - report the failure on stderr, exit 1
+        sys.stderr.write("FAIL: token (%s): %s\n" % (connector, exc))
+        return None
+
+
 def main(argv):
     if len(argv) >= 2 and argv[0] == "probe":
         return probe(argv[1])
-    if len(argv) >= 5 and argv[0] == "login":
-        return login(*argv[1:5])
+    if len(argv) >= 2 and argv[0] == "chooser":
+        return chooser(argv[1])
+    if len(argv) >= 6 and argv[0] == "login":
+        return login(*argv[1:6])
+    if len(argv) >= 7 and argv[0] == "token":
+        tok = token(*argv[1:7])
+        if tok is None:
+            return 1
+        print(tok)
+        return 0
     print(__doc__)
     return 2
 

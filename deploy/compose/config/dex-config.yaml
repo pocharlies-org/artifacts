@@ -1,40 +1,48 @@
-# Dex for the local dev stack: three static users (the second and third exist so plugins
-# can test sharing between people and a refusal for someone outside the ACL), each with a
-# distinct display name (Dex puts `username` in the id_token `name` claim), password
-# grant enabled so the e2e can obtain an id_token without a browser. The passwords are
-# fixed dev placeholders.
-# One issuer URL for everyone: the host (browser, e2e.sh) reaches Dex on the published
-# 127.0.0.1:5556, and oauth2-proxy shares the Dex container's network namespace
-# (docker-compose.yml), so 127.0.0.1:5556 is Dex for it too. Literal on purpose: Dex
-# does not expand environment variables in `issuer`.
+# Dex login broker for the local dev stack (the production path): memory storage, no password
+# DB, no local connector, one static client (oauth2-proxy), skipApprovalScreen, authorization
+# code flow only. Two connectors are configured with the ids the gate maps through
+# GATE_DEX_CONNECTOR_MICROSOFT and GATE_DEX_CONNECTOR_GOOGLE (microsoft, google); in the chart
+# they are the real `microsoft`/`google` connector types, here they are `oidc` connectors
+# pointing at the test upstream IdP dex-idp so the chooser page and both login flows can be
+# exercised without a real identity provider. Fixed dev placeholders only.
+# The issuer is literal: Dex does not expand environment variables in `issuer`. Both the host
+# browser and oauth2-proxy (which shares this network namespace) reach 127.0.0.1:5556.
 issuer: http://127.0.0.1:5556/dex
 storage:
   type: memory
 web:
   http: 0.0.0.0:5556
 oauth2:
-  # the resource-owner password grant (e2e.sh, no browser) logs in via the local DB
-  passwordConnector: local
-enablePasswordDB: true
-staticPasswords:
-  - email: "test@example.com"
-    # bcrypt of "test-password" (dev only)
-    hash: "$2a$10$jBIY5t1en/2umGuVZX/EZOFaR17ROfctS1iFlRQM0osvj7Et/vrNS"
-    username: "Test One"
-    userID: "11111111-2222-4333-8444-555555555555"
-  - email: "test2@example.com"
-    # bcrypt of "test2-password" (dev only)
-    hash: "$2a$10$QBxGuMEVwvFSrdEZYDu/YO/3gqRihjmnTepaiCb5ReH6gcJ7aMLTy"
-    username: "Test Two"
-    userID: "22222222-3333-4444-8555-666666666666"
-  - email: "test3@example.com"
-    # bcrypt of "test3-password" (dev only)
-    hash: "$2a$10$eOKMrF/MQViLptht4wQ0zOqENduSBbGFb0E9uLFklpb6A/bN9Un26"
-    username: "Test Three"
-    userID: "33333333-4444-4555-8666-777777777777"
+  skipApprovalScreen: true
+  responseTypes: ["code"]
+  grantTypes: ["authorization_code"]
+expiry:
+  idTokens: 24h
+  authRequests: 1h
+  signingKeys: 6h
+enablePasswordDB: false
 staticClients:
   - id: artifacts-dev
     secret: artifacts-dev-secret-not-a-real-secret
     name: artifacts dev
     redirectURIs:
       - "http://127.0.0.1:8080/oauth2/callback"
+connectors:
+  - type: oidc
+    id: microsoft
+    name: Microsoft
+    config:
+      issuer: http://127.0.0.1:5557/dex
+      clientID: broker-microsoft
+      clientSecret: broker-microsoft-secret-not-a-real-secret
+      redirectURI: http://127.0.0.1:5556/dex/callback
+      scopes: ["openid", "email", "profile"]
+  - type: oidc
+    id: google
+    name: Google
+    config:
+      issuer: http://127.0.0.1:5557/dex
+      clientID: broker-google
+      clientSecret: broker-google-secret-not-a-real-secret
+      redirectURI: http://127.0.0.1:5556/dex/callback
+      scopes: ["openid", "email", "profile"]
