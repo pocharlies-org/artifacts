@@ -26,7 +26,7 @@ jobs:
       - name: e2e tests (fake MinIO + fake oauth2-proxy)
         run: python3 -I -m unittest discover -s tests -p 'e2e_*.py' -v
       - name: shell syntax
-        run: bash -n cli/publish.sh deploy/compose/e2e.sh deploy/compose/bootstrap.sh tests/gate_image_smoke.sh
+        run: bash -n cli/publish.sh deploy/compose/e2e.sh deploy/compose/bootstrap.sh tests/gate_image_smoke.sh tests/dex_image_smoke.sh
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
           version: v3.16.3
@@ -144,3 +144,38 @@ jobs:
             -f gate/Dockerfile -t "artifacts-gate:$GITHUB_SHA" .
       - name: smoke test the image
         run: tests/gate_image_smoke.sh "artifacts-gate:$GITHUB_SHA" "$GITHUB_SHA"
+
+  dex-image:
+    # Builds dex/Dockerfile exactly as publish.yml does, smoke-tests it (read-only root
+    # filesystem, uid/gid 65532, /dex/healthz 200) and scans it with trivy (0 CRITICAL, 0 HIGH
+    # with a fix). Never pushes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: build dex image (linux/amd64)
+        run: |
+          docker build --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -f dex/Dockerfile -t "artifacts-dex:$GITHUB_SHA" .
+      - name: smoke test the image
+        run: tests/dex_image_smoke.sh "artifacts-dex:$GITHUB_SHA" "$GITHUB_SHA"
+      - name: install trivy (pinned release, checksum verified)
+        run: |
+          version=0.76.2
+          tarball="trivy_${version}_Linux-64bit.tar.gz"
+          sha256="bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${version}/${tarball}" \
+            -o "/tmp/${tarball}"
+          echo "${sha256}  /tmp/${tarball}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "/tmp/${tarball}" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: trivy image gate (0 CRITICAL, 0 HIGH with a fix)
+        run: |
+          trivy --version
+          trivy image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
+            "artifacts-dex:$GITHUB_SHA"

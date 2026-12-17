@@ -53,7 +53,7 @@ oauth2Proxy:
 dex:
   # Required, digest-pinned image (<repository>@sha256:<64 lowercase hex>). A tag-only or
   # floating reference is refused.
-  image: dexidp/dex:v2.41.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  image: ghcr.io/pocharlies-org/artifacts-dex:v2.46.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
   # The one static client that may ask Dex for a login (oauth2-proxy). Its secret is read
   # from dex.secrets.staticClientSecretItem.
   staticClientID: artifacts-proxy-example

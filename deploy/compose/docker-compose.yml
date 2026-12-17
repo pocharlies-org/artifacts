@@ -6,6 +6,10 @@
 #   docker compose up bootstrap          # one-shot: bucket, ILM, anonymous pub/, S3 users
 #   ./e2e.sh                             # full end-to-end (publish, reads, negatives)
 #
+# Both Dex services default to the upstream dexidp/dex:v2.41.1 image for local dev only; set
+# DEX_IMAGE to run the built in-house image (README, "Dex image"), e.g.:
+#   DEX_IMAGE=artifacts-dex:<40-hex commit> docker compose up -d
+#
 # Plugins (docs/plugins.md) join this stack without editing it: a plugin's own compose file
 # `include:`s this one and sets these variables (all empty/defaults here):
 #   ARTIFACTS_CADDY_PLUGINS  Caddy lines `import plugin /_<name>/ <service>:<port>` (route)
@@ -59,18 +63,26 @@ services:
   # Dex listener in the same namespace) so both issuers are loopback-reachable from the host
   # browser and from the containers sharing the namespace. No host.docker.internal.
   dex-idp:
-    image: dexidp/dex:v2.41.1
-    command: ["dex", "serve", "/dex/config.yaml"]
+    image: ${DEX_IMAGE:-dexidp/dex:v2.41.1}
+    # Both the upstream image and the in-house image have /usr/local/bin/dex. The entrypoint
+    # override bypasses the upstream docker-entrypoint/gomplate templating and runs the binary
+    # directly, as the chart does; `command` supplies only the subcommand and config path
+    # (compose `command` replaces CMD, so without the entrypoint override the in-house image
+    # would run `dex dex serve`).
+    entrypoint: ["/usr/local/bin/dex"]
+    command: ["serve", "/dex/config.yaml"]
     ports:
       - "127.0.0.1:5557:5557"   # upstream test IdP issuer http://127.0.0.1:5557/dex
       - "127.0.0.1:5556:5556"   # broker Dex issuer http://127.0.0.1:5556/dex (shared namespace)
     volumes:
       - ./config/dex-idp-config.yaml:/dex/config.yaml:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5557/dex/.well-known/openid-configuration >/dev/null"]
+      # runs the binary directly (not through the entrypoint); the distroless image has no wget
+      test: ["CMD", "/usr/local/bin/dex", "version"]
       interval: 2s
       timeout: 3s
       retries: 30
+    restart: on-failure
     networks:
       default:
         # oauth2-proxy and the broker Dex share this network namespace: give it the
@@ -81,16 +93,18 @@ services:
   # Dex login broker (production path): no password DB, no local connector, one static client
   # for oauth2-proxy, connectors with ids microsoft and google (Dex chooser offers both).
   dex:
-    image: dexidp/dex:v2.41.1
-    command: ["dex", "serve", "/dex/config.yaml"]
+    image: ${DEX_IMAGE:-dexidp/dex:v2.41.1}
+    entrypoint: ["/usr/local/bin/dex"]
+    command: ["serve", "/dex/config.yaml"]
     network_mode: "service:dex-idp"
     volumes:
       - ./config/dex-config.yaml:/dex/config.yaml:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5556/dex/.well-known/openid-configuration >/dev/null"]
+      test: ["CMD", "/usr/local/bin/dex", "version"]
       interval: 2s
       timeout: 3s
       retries: 30
+    restart: on-failure
     # its oidc connectors do discovery at startup: wait until the upstream test IdP answers
     depends_on: {dex-idp: {condition: service_healthy}}
 

@@ -56,6 +56,17 @@ for i in $(seq 1 60); do
   sleep 2
 done
 [[ "$code" != 000 && "$code" != 502 ]] || { echo "oauth2-proxy not ready ($code)"; exit 1; }
+# the Dex services' healthcheck is `dex version` (no HTTP), so wait for their HTTP endpoints:
+# broker Dex healthz (port 5556) and the test upstream IdP's OIDC discovery (port 5557)
+for endpoint in "http://127.0.0.1:5556/dex/healthz" \
+                "http://127.0.0.1:5557/dex/.well-known/openid-configuration"; do
+  for i in $(seq 1 60); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$endpoint")
+    [[ "$code" == 200 ]] && break
+    sleep 2
+  done
+  [[ "$code" == 200 ]] || { echo "dex not ready at $endpoint ($code)"; exit 1; }
+done
 
 # ---- publish a pub/ artifact with the CLI (prints plugin links) ------------------------
 RUN="e2e-$(date +%s)"

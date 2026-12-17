@@ -170,8 +170,8 @@ and `./e2e.sh` then also checks that path.
 The compose stack runs Dex as the login broker on the production path (memory storage, no
 password DB, no local connector, one static client for oauth2-proxy, `skipApprovalScreen: true`,
 two connectors with ids `microsoft` and `google`, so the chooser page offers a Microsoft link
-and a Google link). The connectors point at `dex-idp`, a second Dex instance (same
-`dexidp/dex:v2.41.1` image) with a local password DB and three example users:
+and a Google link). The connectors point at `dex-idp`, a second Dex instance (the same image as
+the broker) with a local password DB and three example users:
 `test@example.com` / `test-password`, `test2@example.com` / `test2-password` and
 `test3@example.com` / `test3-password` (the extra two let plugins test sharing and refusals),
 with the display names *Test One*, *Test Two* and *Test Three* (the id_token `name` claim that
@@ -181,6 +181,16 @@ gate maps the connector ids through `GATE_DEX_CONNECTOR_MICROSOFT=microsoft` and
 `GATE_DEX_CONNECTOR_GOOGLE=google` and enforces the reserved example domains in
 `GATE_MICROSOFT_DOMAINS` / `GATE_GOOGLE_DOMAINS`. The chart's real `microsoft`/`google`
 connector types are proven by `helm template` in the chart tests.
+Both Dex services default to the upstream `dexidp/dex:v2.41.1` image **for local dev only**
+(never deployed); `DEX_IMAGE=artifacts-dex:<40-hex commit> docker compose up -d` runs the built
+in-house image (see [Dex image](#dex-image)) for both the broker and `dex-idp`. Both services set
+`entrypoint: ["/usr/local/bin/dex"]` and `command: ["serve", "/dex/config.yaml"]`, which exists in
+both images and bypasses the upstream `docker-entrypoint`/`gomplate` template step in dev too
+(compose `command` overrides the image `CMD`, so the entrypoint override is required for the
+in-house image); the healthcheck is `dex version` (run directly, not through the entrypoint;
+the distroless image has no `wget`); and `restart: on-failure` retries a Dex boot that starts
+before the upstream test IdP answers. `e2e.sh` waits for HTTP readiness on the broker healthz
+and the test upstream's OIDC discovery before its assertions.
 Publish your own:
 
 ```bash
@@ -368,6 +378,54 @@ tests/gate_image_smoke.sh artifacts-gate:dev "$(git rev-parse HEAD)"
 The compose stack keeps the stock Python image with `gate/gate.py` mounted, so edits to the
 gate show up without a rebuild.
 
+## Dex image
+
+`dex/Dockerfile` builds our own Dex image and replaces the upstream Dex image in production
+(the upstream images fail the vulnerability gate): Dex `v2.46.1` compiled from the pinned commit
+`75eb19238e10fc4750e7efb05a4031b254b04029` (tag `v2.46.1`, asserted at build time) on a
+digest-pinned Go `1.27.5` builder (`golang:1.27.5-alpine3.24`) and a digest-pinned
+`gcr.io/distroless/static-debian13:nonroot` base, with `dex/dependencies.patch` (module version
+bumps only, one header line per bump naming the module, version change and advisory; no
+`replace`/`exclude`/`retract`, no code patches, checksum database on, `go mod verify`). Only
+`cmd/dex` is built: the image has no `docker-entrypoint`, no `gomplate` and no entrypoint
+templating; the chart and compose pass an already-rendered config to `dex serve`. The runtime is
+numeric non-root `65532:65532`, runs with a read-only root filesystem, and carries the labels
+`org.opencontainers.image.source`, `org.opencontainers.image.revision`,
+`org.opencontainers.image.version=v2.46.1` and `org.opencontainers.image.title=artifacts-dex`.
+
+Every commit on `main` is published by `.github/workflows/publish.yml` (branches and pull
+requests build, smoke-test and trivy-scan it in CI, never push it) as
+`ghcr.io/pocharlies-org/artifacts-dex:<40-hex commit>` for `linux/amd64`, with a signed build
+provenance attestation. Reference the **digest**:
+
+```bash
+sha=<40-hex commit on main>
+digest=$(docker buildx imagetools inspect "ghcr.io/pocharlies-org/artifacts-dex:$sha" \
+           --format '{{json .Manifest}}' | jq -r .digest)
+gh attestation verify "oci://ghcr.io/pocharlies-org/artifacts-dex@$digest" \
+  -R pocharlies-org/artifacts \
+  --signer-workflow pocharlies-org/artifacts/.github/workflows/publish.yml \
+  --source-ref refs/heads/main --source-digest "$sha" --deny-self-hosted-runners
+```
+
+**Build and check it yourself** (from the repository root; the root `.dockerignore` lets only
+`gate/gate.py` and `dex/dependencies.patch` into the build context):
+
+```bash
+docker build --platform linux/amd64 --provenance=false --sbom=false \
+  --build-arg REVISION="$(git rev-parse HEAD)" \
+  --build-arg SOURCE="https://github.com/pocharlies-org/artifacts" \
+  -f dex/Dockerfile -t artifacts-dex:dev .
+docker run --rm --entrypoint /usr/local/bin/dex artifacts-dex:dev version
+tests/dex_image_smoke.sh artifacts-dex:dev "$(git rev-parse HEAD)"
+trivy image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 artifacts-dex:dev
+```
+
+The smoke test runs the image read-only as `65532:65532` with no capabilities, serves
+`/dex/healthz` 200 from a minimal mounted config and checks no file is written.
+`dex/README.md` documents the dependency bump procedure and the full rebuild procedure for a new
+Dex release or CVE.
+
 ## Publishing
 
 **CLI** — `cli/publish.sh` (bash + curl, SigV4): renders an `index.html` around your
@@ -472,7 +530,7 @@ the chart refuses anything else.
 | `artifactsGate.anonymousPubThroughGate` | `false` | with `artifactsGate.anonymousPubEnabled`: `false` serves `pub/` straight from MinIO (rule 2, `.acl.json` and listings kept off it); `true` makes rule 2 ask the gate's anonymous decision first (middleware `gate-pub-auth`, `/_gate/pub-auth`, `trustForwardHeader` always `false`), so a missing key, a key with an ACL, a listing and an `.acl.json` get the gate's one `404` page and never MinIO's error. `gate-pub-auth` is rendered whenever anonymous `pub/` is on, so turning this on changes routes only; the chart refuses `true` without anonymous `pub/` |
 | `oauth2Proxy.emailDomains` | `[example.com]` (example) | one `--email-domain` per entry of the deduplicated union with `googleDomains`; `--email-domain=*` is never rendered and an empty union is refused; an entry `*` is refused; also `GATE_MICROSOFT_DOMAINS` |
 | `googleDomains` | `[]` | lowercase exact Google domains allowed to sign in through Dex (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`, no wildcard, duplicates removed). Empty (default) disables the Google connector and every Google identity; non-empty renders the Google connector with `hostedDomains` = this list, adds the domains to the `--email-domain` union and renders `GATE_GOOGLE_DOMAINS` + `GATE_DEX_CONNECTOR_GOOGLE` |
-| `dex.image` | example digest-pinned `dexidp/dex:v2.41.1` | required; refused without `@sha256:<64 lowercase hex>` (no tag-only or floating image) |
+| `dex.image` | example digest-pinned `ghcr.io/pocharlies-org/artifacts-dex:v2.46.1` | required; refused without `@sha256:<64 lowercase hex>` (no tag-only or floating image); the image is built by `dex/Dockerfile` (see [Dex image](#dex-image)) |
 | `dex.connectors.microsoft.id` / `.name` / `.tenant` / `.clientID` | `microsoft` / `Microsoft` / example GUID / example id | Microsoft connector: id `^[a-z0-9][a-z0-9-]{0,31}$` required and distinct from the Google id; name displayed; `tenant` a fixed single-tenant directory GUID (`common`, `organizations`, `consumers` refused); `groupNameFormat: id` hard-coded; no `emailToLowercase`; `promptType: select_account`; no explicit scopes |
 | `dex.connectors.google.id` / `.name` / `.clientID` | `google` / `Google` / example id | required only when `googleDomains` is non-empty: one Google connector with `hostedDomains` = `googleDomains`, derived callback redirect URI, no groups/service account/`domainToAdminEmail`, no `promptType`, no explicit scopes |
 | `dex.staticClientID` | example id | required; the single static client (oauth2-proxy) whose redirect URI is `https://<artifactsHost>/oauth2-artifacts/callback` and whose secret comes from `dex.secrets.staticClientSecretItem` |
@@ -583,6 +641,7 @@ python3 -I tests/check_chart_values.py                 # chart: annotations, for
 python3 -I tests/check_single_namespace.py             # chart: one namespace for every object
 python3 -I tests/check_gate_policy.py                  # chart + compose: gate writes only root ACLs
 docker build -f gate/Dockerfile -t artifacts-gate:dev . && tests/gate_image_smoke.sh artifacts-gate:dev
+docker build -f dex/Dockerfile -t artifacts-dex:dev . && tests/dex_image_smoke.sh artifacts-dex:dev
 cd deploy/compose && docker compose up -d && docker compose up bootstrap && ./e2e.sh  # full stack (Docker required)
 ```
 
@@ -591,13 +650,15 @@ cd deploy/compose && docker compose up -d && docker compose up bootstrap && ./e2
 ```
 gate/gate.py          the gate (single stdlib-only file, two listeners)
 gate/Dockerfile       the gate image (digest-pinned base, non-root, read-only root filesystem)
+dex/Dockerfile        the Dex image (pinned source, Go builder and distroless base, dependency patch)
+dex/README.md         Dex image rebuild and dependency bump procedure
 helm/artifacts/       chart: Dex login broker + gate + oauth2-proxy + routes + plugin routes + bootstrap Job
 cli/                  publisher (publish.sh + render.py)
 mcp/                  MCP server (server.py + artifacts_lib.py)
 deploy/compose/       local dev stack (MinIO + Dex broker + dex-idp test upstream + oauth2-proxy + gate + Caddy) + e2e.sh
 tests/                unit + e2e suites
 docs/plugins.md       the plugin contract
-.github/workflows/    ci.yml (tests, chart checks, image smoke test), publish.yml (gate image, main only)
+.github/workflows/    ci.yml (tests, chart checks, gate and Dex image smoke/scan), publish.yml (gate and Dex images, main only)
 ```
 
 ## License
