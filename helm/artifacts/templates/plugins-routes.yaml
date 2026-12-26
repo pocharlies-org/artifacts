@@ -33,6 +33,7 @@
   {{- fail (printf "plugin %s: pathPrefix %s collides with the reserved core path %s" $name $prefix $r) }}
 {{- end }}
 {{- end }}
+{{- if eq (include "artifacts.flag" (list "routes.enabled" $.Values.routes.enabled)) "true" }}
 ---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
@@ -55,4 +56,5 @@ spec:
         - name: {{ required (printf "plugin %s needs a service" $name) $p.service }}
           namespace: {{ default $.Values.namespaces.sso $p.namespace }}
           port: {{ required (printf "plugin %s needs a port" $name) $p.port }}
+{{- end }}
 {{- end }}

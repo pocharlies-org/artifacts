@@ -60,6 +60,21 @@
 {{- end }}
 {{- $dexMicrosoftID := $dexMicrosoft.id | default "" }}
 {{- $dexGoogleID := $dexGoogle.id | default "" }}
+{{- if eq (toString $dexMicrosoft.enabled) "false" }}
+{{- $dexMicrosoftID = "" }}
+{{- end }}
+{{- $googleAny := eq (include "artifacts.flag" (list "googleAnyAccount" .Values.googleAnyAccount)) "true" }}
+{{- $signing := eq (include "artifacts.flag" (list "gate.upstreamSigning" .Values.gate.upstreamSigning)) "true" }}
+{{- $shortUrls := eq (include "artifacts.flag" (list "gate.shortUrls" .Values.gate.shortUrls)) "true" }}
+{{- $requestAccess := eq (include "artifacts.flag" (list "gate.requestAccess" .Values.gate.requestAccess)) "true" }}
+{{- $admins := .Values.gate.admins | default list }}
+{{- if not (kindIs "slice" $admins) }}
+{{- fail (printf "gate.admins must be a list of emails, got %v" $admins) }}
+{{- end }}
+{{- $s3Endpoint := .Values.gate.s3Endpoint | default "" }}
+{{- if and $s3Endpoint (not (regexMatch "^https?://[a-z0-9.-]+(:[0-9]{1,5})?$" $s3Endpoint)) }}
+{{- fail (printf "gate.s3Endpoint must be http(s)://<host>[:port] without a path, got %q" $s3Endpoint) }}
+{{- end }}
 {{- $baked := .Values.gate.bakedImage | default false }}
 {{- if not (kindIs "bool" $baked) }}
 {{- fail (printf "gate.bakedImage must be a boolean (true or false), got %v" $baked) }}
@@ -149,6 +164,7 @@ spec:
         app.kubernetes.io/part-of: artifacts
     spec:
       automountServiceAccountToken: false   # the gate never talks to the Kubernetes API
+      {{- with include "artifacts.podPlacement" . }}{{ . | nindent 6 }}{{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -163,7 +179,11 @@ spec:
           command: ["python3", "/app/gate.py"]
           env:
             - name: MINIO_ENDPOINT
-              value: http://{{ .Values.minio.service }}.{{ .Values.minio.namespace }}.svc.cluster.local:{{ .Values.minio.port }}
+              value: {{ $s3Endpoint | default (printf "http://%s.%s.svc.cluster.local:%v" .Values.minio.service .Values.minio.namespace .Values.minio.port) }}
+            {{- with .Values.gate.s3Region }}
+            - name: GATE_S3_REGION
+              value: {{ . | quote }}
+            {{- end }}
             - name: GATE_BUCKET
               value: {{ include "artifacts.bucket" . | quote }}
             - name: OAUTH2_AUTH_URL
@@ -178,9 +198,29 @@ spec:
               value: {{ join "," $gateGoogleDomains | quote }}
             - name: GATE_DEX_CONNECTOR_MICROSOFT
               value: {{ $dexMicrosoftID | quote }}
-            {{- if $gateGoogleDomains }}
+            {{- if or $gateGoogleDomains $googleAny }}
             - name: GATE_DEX_CONNECTOR_GOOGLE
               value: {{ $dexGoogleID | quote }}
+            {{- end }}
+            {{- if $googleAny }}
+            - name: GATE_GOOGLE_ANY_ACCOUNT
+              value: "true"
+            {{- end }}
+            {{- with $admins }}
+            - name: GATE_ADMINS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if $shortUrls }}
+            - name: GATE_SHORT_URLS
+              value: "true"
+            {{- end }}
+            {{- if not $requestAccess }}
+            - name: GATE_REQUEST_ACCESS
+              value: "false"
+            {{- end }}
+            {{- if not $signing }}
+            - name: GATE_UPSTREAM_SIGNING
+              value: "false"
             {{- end }}
             - name: GATE_ANONYMOUS_PUB_ENABLED
               value: {{ .Values.artifactsGate.anonymousPubEnabled | quote }}
@@ -204,12 +244,14 @@ spec:
             - name: MINIO_SECRET_KEY
               valueFrom:
                 secretKeyRef: {name: {{ .Values.gate.s3SecretName }}, key: secret-key}
+            {{- if $signing }}
             - name: GATE_READ_ACCESS_KEY
               valueFrom:
                 secretKeyRef: {name: {{ required "gate.readS3SecretName is required (read-signing S3 user)" .Values.gate.readS3SecretName }}, key: access-key}
             - name: GATE_READ_SECRET_KEY
               valueFrom:
                 secretKeyRef: {name: {{ .Values.gate.readS3SecretName }}, key: secret-key}
+            {{- end }}
             - name: SLACK_BOT_TOKEN
               valueFrom:
                 secretKeyRef: {name: {{ .Values.gate.slackSecretName }}, key: bot-token, optional: true}

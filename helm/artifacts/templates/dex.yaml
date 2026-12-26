@@ -50,7 +50,16 @@
 {{- $msItem := $sec.microsoftClientSecretItem | default "" }}
 {{- $staticItem := $sec.staticClientSecretItem | default "" }}
 {{- $googItem := $sec.googleClientSecretItem | default "" }}
-{{- range $name := list "microsoftClientSecretItem" "staticClientSecretItem" }}
+{{- $msEnabled := true }}
+{{- $connsRaw := $dex.connectors | default dict }}
+{{- if and (kindIs "map" $connsRaw) (kindIs "map" ($connsRaw.microsoft | default dict)) (hasKey ($connsRaw.microsoft | default dict) "enabled") }}
+{{- $msEnabled = eq (include "artifacts.flag" (list "dex.connectors.microsoft.enabled" $connsRaw.microsoft.enabled)) "true" }}
+{{- end }}
+{{- $requiredItems := list "staticClientSecretItem" }}
+{{- if $msEnabled }}
+{{- $requiredItems = prepend $requiredItems "microsoftClientSecretItem" }}
+{{- end }}
+{{- range $name := $requiredItems }}
 {{- $v := index $sec $name }}
 {{- if not (and (kindIs "string" $v) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $v)) }}
 {{- fail (printf "dex.secrets.%s is required (a secret item name: letters, digits, . _ -), got %q" $name (toString $v)) }}
@@ -72,7 +81,14 @@
 {{- $googleDomains = append $googleDomains $d }}
 {{- end }}
 {{- $googleDomains = uniq $googleDomains }}
-{{- $googleEnabled := gt (len $googleDomains) 0 }}
+{{- $googleAny := eq (include "artifacts.flag" (list "googleAnyAccount" .Values.googleAnyAccount)) "true" }}
+{{- if and $googleAny $googleDomains }}
+{{- fail "googleAnyAccount=true admits every Google domain: leave googleDomains empty" }}
+{{- end }}
+{{- $googleEnabled := or $googleAny (gt (len $googleDomains) 0) }}
+{{- if not (or $msEnabled $googleEnabled) }}
+{{- fail "no login connector: dex.connectors.microsoft.enabled=false needs googleDomains or googleAnyAccount" }}
+{{- end }}
 {{- if $googleEnabled }}
 {{- if not (and (kindIs "string" $googItem) (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $googItem)) }}
 {{- fail (printf "dex.secrets.googleClientSecretItem is required when googleDomains is non-empty, got %q" (toString $googItem)) }}
@@ -93,6 +109,7 @@
 {{- $msName := $ms.name | default "" }}
 {{- $msTenant := $ms.tenant | default "" }}
 {{- $msClient := $ms.clientID | default "" }}
+{{- if $msEnabled }}
 {{- if not (and (kindIs "string" $msID) (regexMatch $idRe $msID)) }}
 {{- fail (printf "dex.connectors.microsoft.id is required (^[a-z0-9][a-z0-9-]{0,31}$), got %q" (toString $msID)) }}
 {{- end }}
@@ -110,6 +127,7 @@
 {{- end }}
 {{- if not (and (kindIs "string" $msClient) (regexMatch $clientRe $msClient)) }}
 {{- fail (printf "dex.connectors.microsoft.clientID is required, got %q" (toString $msClient)) }}
+{{- end }}
 {{- end }}
 {{- $g := $conns.google | default dict }}
 {{- if not (kindIs "map" $g) }}
@@ -180,6 +198,7 @@ spec:
         app.kubernetes.io/part-of: artifacts
     spec:
       automountServiceAccountToken: false
+      {{- with include "artifacts.podPlacement" . }}{{ . | nindent 6 }}{{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: {{ int $dex.runAsUser }}
@@ -275,6 +294,7 @@ spec:
               redirectURIs:
                 - {{ $proxyCallback | quote }}
           connectors:
+            {{- if $msEnabled }}
             - type: microsoft
               id: {{ $msID | quote }}
               name: {{ $msName | quote }}
@@ -285,6 +305,7 @@ spec:
                 tenant: {{ $msTenant | quote }}
                 groupNameFormat: id
                 promptType: select_account
+            {{- end }}
             {{- if $googleEnabled }}
             - type: google
               id: {{ $gID | quote }}
@@ -293,20 +314,36 @@ spec:
                 clientID: {{ $gClient | quote }}
                 clientSecret: {{ "{{ .google_client_secret }}" }}
                 redirectURI: {{ $callback | quote }}
+                {{- if $googleAny }}
+                # Dex sends prompt to Google only with offline_access (oauth2-proxy --scope)
+                promptType: select_account
+                {{- else }}
                 hostedDomains:
                   {{- range $d := $googleDomains }}
                   - {{ $d | quote }}
                   {{- end }}
+                {{- end }}
             {{- end }}
   data:
+    {{- if $msEnabled }}
     - secretKey: microsoft_client_secret
       remoteRef:
         key: {{ $msItem | quote }}
+        {{- with $sec.microsoftClientSecretProperty }}
+        property: {{ . | quote }}
+        {{- end }}
+    {{- end }}
     - secretKey: static_client_secret
       remoteRef:
         key: {{ $staticItem | quote }}
+        {{- with $sec.staticClientSecretProperty }}
+        property: {{ . | quote }}
+        {{- end }}
     {{- if $googleEnabled }}
     - secretKey: google_client_secret
       remoteRef:
         key: {{ $googItem | quote }}
+        {{- with $sec.googleClientSecretProperty }}
+        property: {{ . | quote }}
+        {{- end }}
     {{- end }}

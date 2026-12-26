@@ -38,6 +38,11 @@
 {{- fail (printf "googleDomains must be a list of domains, got %v" $googleDomains) }}
 {{- end }}
 {{- $domains := concat $opDomains $googleDomains | uniq }}
+{{- $googleAny := eq (include "artifacts.flag" (list "googleAnyAccount" .Values.googleAnyAccount)) "true" }}
+{{- if $googleAny }}
+{{- /* any Google account may sign in: what it reads is each artifact's list (the gate) */}}
+{{- $domains = list "*" }}
+{{- end }}
 {{- if not $domains }}
 {{- fail "oauth2Proxy.emailDomains and googleDomains are both empty: at least one sign-in domain is required (--email-domain=* is never rendered)" }}
 {{- end }}
@@ -85,6 +90,7 @@ spec:
         app.kubernetes.io/part-of: artifacts
     spec:
       automountServiceAccountToken: false   # oauth2-proxy never talks to the Kubernetes API
+      {{- with include "artifacts.podPlacement" . }}{{ . | nindent 6 }}{{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -108,7 +114,7 @@ spec:
             - --oidc-groups-claim=groups
             # no --allowed-group by default (oauth2Proxy.extraArgs can add one): IdP membership is the
             # gate's "signed in" test; the artifact ACL decides access
-            - --scope=openid email profile groups federated:id
+            - --scope=openid email profile groups federated:id{{ if $googleAny }} offline_access{{ end }}
             - --code-challenge-method=S256
             - --proxy-prefix=/oauth2-{{ $slug }}
             - --redirect-url=https://{{ .Values.artifactsHost }}/oauth2-{{ $slug }}/callback

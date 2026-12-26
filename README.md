@@ -54,7 +54,11 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
   root: `u/<run>/.acl.json`, `g/<slug>/<run>/.acl.json` (`owner`, `users`, `groups`,
   `expires`; an ACL whose `owner` is set but not a string, whose `users` or `groups` is
   set but not a list, or whose `expires` is set but not a date the gate can read (`YYYY-MM-DD`
-  or an ISO 8601 date-time), is unusable like one that is not JSON: it lets nobody in). Every file of the artifact, at any depth, answers to it (a zip with
+  or an ISO 8601 date-time), or whose `public` is present and not a boolean, is unusable like
+  one that is not JSON: it lets nobody in). `"public": true` on a `u/` artifact opens it to
+  anyone, without a session, until it expires. A Google account listed in `GATE_ADMINS` reads
+  every `u/` artifact until it expires, and gets 404 for a `u/` object that does not exist. A
+  denied page says which account is signed in and offers **Use another account**. Every file of the artifact, at any depth, answers to it (a zip with
   subfolders is one artifact); an `.acl.json` below the root is never read or served, and
   an approval only ever updates the root one. Denied whatever ACL objects exist: a key
   directly under `u/` or `g/<slug>/` (no artifact root), `acl/…`, and anything outside
@@ -462,7 +466,18 @@ Everything is environment-driven; nothing is hardcoded.
 | `GATE_BUCKET` | `artifacts` | bucket served; an S3 bucket name (`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`), the gate refuses to start otherwise |
 | `MINIO_ENDPOINT` | — | S3 endpoint (path-style) |
 | `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | required | least-privilege gate user (ACL + `_gate/` state work) |
-| `GATE_READ_ACCESS_KEY` / `GATE_READ_SECRET_KEY` | required | read-signing user: signs forwarded reads only; must differ from the gate user (the gate refuses to start otherwise) |
+| `GATE_READ_ACCESS_KEY` / `GATE_READ_SECRET_KEY` | required | read-signing user: signs forwarded reads only; must differ from the gate user (the gate refuses to start otherwise); not needed with `GATE_UPSTREAM_SIGNING=false` |
+| `GATE_UPSTREAM_SIGNING` | `true` | `false`: an allowed read is answered without S3 signature headers, for an upstream that needs none; `x-amz-*`/`x-minio-*` headers, never-served keys and query strings are still refused |
+| `GATE_S3_REGION` | `us-east-1` | SigV4 region of every signature |
+| `GATE_GOOGLE_ANY_ACCOUNT` | `false` | `true`: a verified Google account of any domain gets a session (`GATE_GOOGLE_DOMAINS` is not consulted) |
+| `GATE_ADMINS` | empty | comma-separated emails: those Google accounts read every `u/` artifact until it expires; a value that is not a list of emails stops the gate |
+| `GATE_SHORT_URLS` | `false` | `true`: a `u/` read without a session is a 302 to `sign_in` coming back to `/<name>` (`u/<name>/index.html`) or `/<name>/<file>`, which your route must serve |
+| `GATE_REQUEST_ACCESS` | `true` | `false`: no access requests: `/_gate/request`, `/_gate/approve`, `/_gate/deny` are 404 and the deny page has no button |
+
+Boolean variables take `true` or `false`; the gate refuses to start on anything else.
+
+| Variable | Default | Meaning |
+|---|---|---|
 | `OAUTH2_AUTH_URL` | required | oauth2-proxy `/auth` URL |
 | `HMAC_KEY_B64` / `HMAC_KEY_FILE` | `/secrets/hmac-key` | signs approve/deny tokens |
 | `PUBLIC_HOST` | `artifacts.example.com` | host used in generated links |
@@ -523,6 +538,14 @@ the chart refuses anything else.
 
 | Value | Default | Meaning |
 |---|---|---|
+| `googleAnyAccount` | `false` | any verified Google account may sign in: `--email-domain=*`, a Google connector without `hostedDomains` and with `promptType: select_account`, `offline_access` added to `--scope` (Dex sends the prompt only then), `GATE_GOOGLE_ANY_ACCOUNT`; refused together with `googleDomains` |
+| `dex.connectors.microsoft.enabled` | `true` | `false`: no Microsoft connector, secret or route; needs `googleDomains` or `googleAnyAccount` |
+| `dex.secrets.microsoftClientSecretProperty` / `.googleClientSecretProperty` / `.staticClientSecretProperty` | unset | `remoteRef.property` of that secret, for stores whose items hold several fields |
+| `gate.s3Endpoint` / `gate.s3Region` | empty | an S3 store outside the chart (`http(s)://<host>[:port]`) and its SigV4 region; empty: the `minio` Service, `us-east-1`. Set `bootstrap.enabled=false` with it: the bootstrap Job is for the MinIO service and replaces the bucket's lifecycle rules |
+| `gate.upstreamSigning` | `true` | `false`: `GATE_UPSTREAM_SIGNING=false`, and `gate.readS3SecretName` is not used |
+| `gate.admins` / `gate.shortUrls` / `gate.requestAccess` | `[]` / `false` / `true` | `GATE_ADMINS` / `GATE_SHORT_URLS` / `GATE_REQUEST_ACCESS` |
+| `nodeSelector` / `imagePullSecrets` | `{}` / `[]` | on every workload of the chart |
+| `routes.enabled` | `true` | `false`: no IngressRoute is rendered |
 | `ingressRouteAnnotations` | `{}` | annotations on every IngressRoute (artifacts host and plugin routes), e.g. `kubernetes.io/ingress.class: traefik-internal` |
 | `gate.requestCaps.perRequester` / `gate.requestCaps.ownerPending` | `20` / `10` | `GATE_REQUESTER_RATE_LIMIT_MAX` / `GATE_OWNER_PENDING_MAX` of the gate (see the gate table); whole numbers from 1 to 999999, anything else is refused |
 | `plugins[].defaultView` | `false` | a boolean, `true` on at most one plugin: the gate redirects a signed-in visitor's top-level navigation to an HTML artifact to that plugin's page for it while the plugin answers `GET <prefix>healthz`, `?raw=1` keeps the plain page (docs/plugins.md §6); renders the gate's `GATE_DEFAULT_VIEW_PREFIX` and `GATE_DEFAULT_VIEW_HEALTH_URL` (`http://<service>.<namespace>.svc.cluster.local:<port><pathPrefix>healthz`, from the same entry), nothing when absent or `false` |

@@ -84,7 +84,10 @@ Always JSON. `200` with a decision, or an error status (§ table below).
 - `reason` — informational; only `allowed` is the decision. The exact strings:
   - allowed: `owner`, `user` (listed in `users`), `group` (member of a listed group),
     `pub: no ACL (anonymous read by design)` (a signed-in visitor on a `pub/` key without
-    ACL), `pub: anonymous (anonymous-pub enabled)` (an anonymous one);
+    ACL), `pub: anonymous (anonymous-pub enabled)` (an anonymous one), `public` (a `u/`
+    artifact whose ACL says `"public": true`, not expired and existing: every visitor, with or
+    without a session, as forwardAuth answers), `admin` (a Google account in `GATE_ADMINS` on a
+    `u/` key);
   - not allowed: `denied` (every deny `decide()` makes: not on the ACL, no ACL outside
     `pub/`, a key with no artifact root, a malformed ACL, an empty groups claim; and a
     refused identity, see below; the detail is written to the gate's log only), `expired` and
@@ -133,7 +136,9 @@ Always JSON. `200` with a decision, or an error status (§ table below).
 
 ### Anonymous visitors
 
-With no session the answer is `allowed: true` **only** for keys under the pub prefixes
+With no session the answer is `allowed: true` for an existing object of a public `u/` artifact
+(`"public": true` in its ACL, not expired; reason `public`), and otherwise **only** for keys
+under the pub prefixes
 (default `pub/`) **and** only while `GATE_ANONYMOUS_PUB_ENABLED` (helm
 `artifactsGate.anonymousPubEnabled`) is true **and** only for a key the gate's anonymous read
 decision would also take: a key that, decoded once, contains `..`, `//`, `\`, `;`, `%`, `#`,
