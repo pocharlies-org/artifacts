@@ -46,3 +46,6 @@ ghcr.io on `main`. Deployments pin images by digest.
 - The chart's bootstrap Job removes every lifecycle rule of the bucket: disable it on a bucket
   you do not own entirely.
 - One gate replica, `Recreate`: write locks are in process.
+- Measured on OVH (`tests/ovh/probe.py`, 2026-12-26): a copy does not drop a tag (use
+  `DELETE ?tagging`), a conditional copy answers 501, and the house bucket is versioned: a delete
+  only adds a marker and no lifecycle rule expires old versions.

@@ -9,7 +9,7 @@ Environment:
     PROBE_OTHER_BUCKET    an existing bucket neither user may touch
     PROBE_ENDPOINT, PROBE_REGION, PROBE_BUCKET               default: OVH sbg, artifacts
 
-Objects go under u/_probe-<random>/ and are deleted at the end. The one thing it leaves is the
+Objects go under u/_probe-<random>/ and every version of them is deleted at the end. The one thing it leaves is the
 lifecycle rule `ttl-45d` (it only matches objects tagged ttl=45): the probe never removes a
 rule. Prints PASS, FAIL or NOTE per capability and exits 1 on any FAIL.
 """
@@ -54,6 +54,20 @@ def rule_ids(xml):
 def put_lifecycle(client, xml):
     md5 = base64.b64encode(hashlib.md5(xml).digest()).decode()
     return client._call("PUT", "", xml, "application/xml", "lifecycle", {"content-md5": md5})
+
+
+def record_versions(client, versions):
+    """Keep (key, version id) of every object write and delete: on a versioned bucket a plain
+    DELETE only adds a delete marker, so the cleanup removes each version by its id."""
+    call = client._call
+
+    def recording(method, key, *args, **kwargs):
+        status, body, headers = call(method, key, *args, **kwargs)
+        if method in ("PUT", "DELETE") and not kwargs.get("query") and headers.get("x-amz-version-id"):
+            versions.append((key, headers["x-amz-version-id"]))
+        return status, body, headers
+
+    client._call = recording
 
 
 def object_checks(gate, prefix, created):
@@ -104,6 +118,17 @@ def object_checks(gate, prefix, created):
               repr(after.get("content-type")))
         tags = gate.get_tags_checked(prefix + "copy")
         check(f"copy {label}", tags[0] == want, str(tags))
+    # an empty x-amz-tagging may be ignored: the two other ways to drop the tag
+    copy("ttl=30")
+    put("copy", b"", x_amz_copy_source=source, x_amz_metadata_directive="REPLACE",
+        x_amz_tagging_directive="REPLACE")
+    tags = gate.get_tags_checked(prefix + "copy")
+    check("copy with REPLACE and no x-amz-tagging removes ttl", tags[0] == {}, str(tags))
+    copy("ttl=30")
+    status = gate._call("DELETE", prefix + "copy", query="tagging")[0]
+    tags = gate.get_tags_checked(prefix + "copy")
+    check("DELETE ?tagging removes ttl", status in (200, 204) and tags[0] == {},
+          f"HTTP {status}, then {tags}")
     expect("conditional copy, wrong source ETag",
            copy("ttl=30", x_amz_copy_source_if_match='"00000000000000000000000000000000"'), 412)
     expect("conditional copy, current source ETag",
@@ -149,6 +174,22 @@ def lifecycle_checks(gate, lifecycle):
     expect("gate user may not write lifecycle", put_lifecycle(gate, xml)[0], 403)
 
 
+def cleanup(gate, created, versions):
+    versioned = {key for key, _ in versions}
+    for key in sorted(created - versioned):
+        status = gate._call("DELETE", key)[0]
+        if status not in (200, 204):
+            check(f"cleanup of {key}", False, f"HTTP {status}: delete it by hand")
+    left = []
+    for key, version in versions:
+        query = urllib.parse.urlencode({"versionId": version}, quote_via=urllib.parse.quote, safe="")
+        status = gate._call("DELETE", key, query=query)[0]
+        if status not in (200, 204):
+            left.append((key, version, status))
+    check("cleanup of every version", not left,
+          f"{len(versions) - len(left)} of {len(versions)} deleted" + (f", left {left}" if left else ""))
+
+
 def main():
     endpoint = os.environ.get("PROBE_ENDPOINT", "https://s3.sbg.io.cloud.ovh.net")
     region = os.environ.get("PROBE_REGION", "sbg")
@@ -163,7 +204,8 @@ def main():
     other = client("GATE", env["PROBE_OTHER_BUCKET"])
     run = "_probe-" + secrets.token_hex(6)
     prefix = f"u/{run}/"
-    created = set()
+    created, versions = set(), []
+    record_versions(gate, versions)
     try:
         object_checks(gate, prefix, created)
         lifecycle_checks(gate, lifecycle)
@@ -187,10 +229,7 @@ def main():
                 created.add(key)
         expect("lifecycle user may not read objects", lifecycle.get(prefix + "cas")[0], 403)
     finally:
-        for key in sorted(created):
-            status = gate._call("DELETE", key)[0]
-            if status not in (200, 204):
-                check(f"cleanup of {key}", False, f"HTTP {status}: delete it by hand")
+        cleanup(gate, created, list(versions))
     print(f"{len(failed)} FAIL" + (f": {failed}" if failed else ""))
     return 1 if failed else 0
 
