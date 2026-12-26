@@ -177,6 +177,7 @@ services:
       HMAC_KEY_FILE: /secrets/hmac-key
     volumes:
       - ../../gate/gate.py:/app/gate.py:ro
+      - ../../gate/s3client.py:/app/s3client.py:ro
       - ./secrets/dev-hmac-key:/secrets/hmac-key:ro
     depends_on: {minio: {condition: service_healthy}}
 

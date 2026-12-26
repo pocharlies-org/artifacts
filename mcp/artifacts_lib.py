@@ -97,6 +97,7 @@ def plugin_links(read_base: str, key: str) -> list[dict]:
     return out
 
 
+# CONTRACT: artifacts.acl.v1
 def acl_for(owner: str, users: list[str], groups: list[str], ttl_days: int) -> str:
     """Gate ACL JSON (gate/gate.py decide() format), expiring with the objects."""
     import json

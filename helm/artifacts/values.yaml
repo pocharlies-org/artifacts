@@ -147,11 +147,11 @@ artifactsGate:
   anonymousPubThroughGate: false
 
 gate:
-  # How the gate code reaches the pod. Both modes run the same file as /app/gate.py.
+  # How the gate code reaches the pod. Both modes run the same files, /app/gate.py and /app/s3client.py.
   #   bakedImage: false (default) — the stock Python image below (gate.image) with the code
-  #     mounted from ConfigMap <sso>/artifact-gate-code, which you recreate from gate/gate.py
+  #     mounted from ConfigMap <sso>/artifact-gate-code, which you recreate from gate/
   #     on every deploy, e.g.:
-  #       kubectl -n sso create configmap artifact-gate-code --from-file=gate/gate.py \
+  #       kubectl -n sso create configmap artifact-gate-code --from-file=gate/gate.py --from-file=gate/s3client.py \
   #         --dry-run=client -o yaml | kubectl apply -f -
   #   bakedImage: true — the gate image built from gate/Dockerfile (published by
   #     .github/workflows/publish.yml, see README "Gate image") with the code inside: no

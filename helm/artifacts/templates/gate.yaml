@@ -1,4 +1,4 @@
-{{- /* artifact-gate. Single-file stdlib service (gate/gate.py), run as /app/gate.py in one of two
+{{- /* artifact-gate. Stdlib service (gate/gate.py and gate/s3client.py), run as /app/gate.py in one of two
        modes (values.yaml "gate"):
          gate.bakedImage=false (default): gate.image (stock Python) + the code mounted from the
                                 ConfigMap <sso>/artifact-gate-code, recreated from git on every deploy.
