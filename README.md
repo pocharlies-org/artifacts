@@ -32,15 +32,17 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
   host (issuer `https://<artifactsHost>/dex` and connector callback
   `https://<artifactsHost>/dex/callback`, both derived from `artifactsHost`; no new hostname
   or certificate). Dex brokers a Microsoft connector (fixed single-tenant directory GUID,
-  `groupNameFormat: id`) and, when `googleDomains` is non-empty, one Google connector
-  (`hostedDomains` = that exact list, no groups/service account). The gate authenticates by
+  `groupNameFormat: id`) and, when `googleDomains` is non-empty or `googleAnyAccount` is
+  true, one Google connector (`hostedDomains` = that exact list, none with `googleAnyAccount`;
+  no groups/service account). The gate authenticates by
   calling oauth2-proxy's `/auth` with the visitor's cookie and never trusts client-supplied
   `X-Auth-Request-*` headers. It derives the provider and verified email only from that 202
   answer: the `Authorization: Bearer <id_token>` payload's
   `federated_claims.connector_id`, mapped through the closed connector map
   (`GATE_DEX_CONNECTOR_MICROSOFT` / `GATE_DEX_CONNECTOR_GOOGLE`), its `email` ASCII-equal to
   `X-Auth-Request-Email`, `email_verified` true, a valid ASCII address and a domain in that
-  provider's configured list (`GATE_MICROSOFT_DOMAINS`, `GATE_GOOGLE_DOMAINS`). Anything
+  provider's configured list (`GATE_MICROSOFT_DOMAINS`, `GATE_GOOGLE_DOMAINS`; not checked for
+  Google with `GATE_GOOGLE_ANY_ACCOUNT`). Anything
   missing, unknown, mismatched or malformed fails closed (uniform 403, reason code in the
   gate log); it never defaults to Microsoft, and no visitor header or ACL entry sets the
   provider. A Microsoft session's identity is the ASCII-lowercased verified email (the Entra
@@ -74,7 +76,7 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
   the login proxy (`oauth2Proxy.emailDomains`, `--allowed-group` in `oauth2Proxy.extraArgs`)
   as the control.
 - **Signed upstream reads**: the bucket has no anonymous read policy outside `pub/`. On
-  allow, the gate answers forwardAuth with SigV4 headers (`Authorization`, `X-Amz-Date`,
+  allow (unless `GATE_UPSTREAM_SIGNING=false`), the gate answers forwardAuth with SigV4 headers (`Authorization`, `X-Amz-Date`,
   `X-Amz-Content-Sha256`) for that exact method, host, path and query, signed with a
   **dedicated read-signing S3 user** (`GATE_READ_ACCESS_KEY`: `s3:GetObject` on the bucket,
   explicit Deny on `_gate/*`, `_plugins/*` and every `.acl.json`, nothing else); the proxy
@@ -87,7 +89,7 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
   and served as the plain page (the opt-out of the default plugin view, below, accepted with or
   without one; the store ignores it). A forwarded read carrying any `x-amz-*` or
   `x-minio-*` request header is refused with 400 before the gate signs anything.
-- **Request access**: a denied visitor can ask the artifact's owner, who gets a one-click
+- **Request access**: unless `GATE_REQUEST_ACCESS=false`, a denied visitor can ask the artifact's owner, who gets a one-click
   approve/deny link (Slack DM). An approval covers the whole artifact, not only the file that
   was asked for (the owner's message, the confirm page and the requester's message name the
   artifact root); a key with no artifact root offers no request (there is no owner to ask),
@@ -130,7 +132,7 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
   listener.
 - **Anonymous `pub/`**: `pub/` is anonymous read by design, for a host reachable on a
   private network only (the chart refuses `artifactsGate.anonymousPubEnabled` together with
-  `publicExposure`). `/_gate/auth` never answers `200` without a session; the anonymous
+  `publicExposure`). `/_gate/auth` never answers `200` without a session on `pub/`; the anonymous
   decision is `GET /_gate/pub-auth`, which asks no identity and allows a read only when the
   object exists and its pub root has no ACL. Any `pub/` key that, decoded once, contains
   `..`, `//`, `\`, `;`, `%`, `#`, `?` or a control character is refused before the store is
@@ -150,7 +152,7 @@ the gate is one stdlib-only Python file, and the whole stack runs on plain Kuber
   (`https://<PUBLIC_HOST><prefix><bucket>/<key>`) instead of the file, while the plugin answers
   `GET <prefix>healthz` on its Service (probed every 5 s by a background thread, 1 s deadline;
   a request only reads the last result; down or unknown means the plain page). Iframes,
-  subresources, `HEAD`, clients without `Sec-Fetch-*`, other files and anonymous visitors are
+  subresources, `HEAD`, clients without `Sec-Fetch-*`, other files, anonymous visitors and reads of a public `u/` artifact are
   served as before, every refusal is the same answer as without it, and `?raw=1` opens the
   plain page. `pub/` served straight from MinIO never reaches the gate, so it opens plain.
 
@@ -267,7 +269,8 @@ Prerequisites and what the chart does:
   `cookie-secret`; the client id/secret are the Dex static client) and the Dex secrets: the
   chart renders ExternalSecret `dex-secrets` from your secret store (`dex.secretStore.kind`
   default `ClusterSecretStore`, `.name` required), mapping the Microsoft connector client
-  secret, the static client secret and (only when `googleDomains` is non-empty) the Google
+  secret (unless that connector is disabled), the static client secret and (only when Google is
+  enabled) the Google
   connector client secret from the item names in `dex.secrets.*Item`. No secret value goes in
   values or git: `dex-secrets` renders the whole Dex `config.yaml` (with `{{ .microsoft_client_secret }}`,
   `{{ .google_client_secret }}`, `{{ .static_client_secret }}` substituted by External
@@ -299,8 +302,8 @@ Prerequisites and what the chart does:
   routes and the bootstrap Job go to `minio.namespace`. Set both to the same value to run
   everything in one namespace (CI checks that such a render has no cross-namespace reference).
 - Who may sign in: oauth2-proxy gets one `--email-domain` per entry of the deduplicated
-  union of `oauth2Proxy.emailDomains` and `googleDomains` (`--email-domain=*` is never
-  rendered, and an empty union is refused). The gate enforces the same lists per provider
+  union of `oauth2Proxy.emailDomains` and `googleDomains` (an empty union is refused;
+  `googleAnyAccount` replaces the union with `--email-domain=*`). The gate enforces the same lists per provider
   through `GATE_MICROSOFT_DOMAINS` (from `oauth2Proxy.emailDomains`) and `GATE_GOOGLE_DOMAINS`
   (from `googleDomains`), and gets the closed connector map from `dex.connectors.*.id`. To
   admit only members of some groups, add one `--allowed-group=<id>` per group to
@@ -499,7 +502,7 @@ Boolean variables take `true` or `false`; the gate refuses to start on anything 
 | `GATE_MICROSOFT_DOMAINS` | `oauth2Proxy.emailDomains` joined | comma-separated lowercase domains allowed for Microsoft sessions; empty refuses every Microsoft session; rendered by the chart from `oauth2Proxy.emailDomains` |
 | `GATE_GOOGLE_DOMAINS` | `googleDomains` joined | comma-separated lowercase exact domains allowed for Google sessions; empty/unset disables Google identities; malformed, empty item, wildcard or non-domain stops the gate at startup; rendered from `googleDomains` |
 | `GATE_DEX_CONNECTOR_MICROSOFT` | `dex.connectors.microsoft.id` | connector id mapped to provider `microsoft` (`^[a-z0-9][a-z0-9-]{0,31}$`, distinct); a missing/unknown connector never defaults to Microsoft |
-| `GATE_DEX_CONNECTOR_GOOGLE` | `dex.connectors.google.id` (only when Google enabled) | connector id mapped to provider `google`; rendered only when `googleDomains` is non-empty |
+| `GATE_DEX_CONNECTOR_GOOGLE` | `dex.connectors.google.id` (only when Google enabled) | connector id mapped to provider `google`; rendered only when Google is enabled (`googleDomains` or `googleAnyAccount`) |
 
 ### Publisher CLI (`cli/publish.sh`)
 
@@ -551,14 +554,14 @@ the chart refuses anything else.
 | `plugins[].defaultView` | `false` | a boolean, `true` on at most one plugin: the gate redirects a signed-in visitor's top-level navigation to an HTML artifact to that plugin's page for it while the plugin answers `GET <prefix>healthz`, `?raw=1` keeps the plain page (docs/plugins.md §6); renders the gate's `GATE_DEFAULT_VIEW_PREFIX` and `GATE_DEFAULT_VIEW_HEALTH_URL` (`http://<service>.<namespace>.svc.cluster.local:<port><pathPrefix>healthz`, from the same entry), nothing when absent or `false` |
 | `gate.trustForwardHeader` | `false` | `trustForwardHeader` of the `gate-auth` forwardAuth middleware; `false` makes Traefik set the `X-Forwarded-*` headers the gate decides on from the request itself |
 | `artifactsGate.anonymousPubThroughGate` | `false` | with `artifactsGate.anonymousPubEnabled`: `false` serves `pub/` straight from MinIO (rule 2, `.acl.json` and listings kept off it); `true` makes rule 2 ask the gate's anonymous decision first (middleware `gate-pub-auth`, `/_gate/pub-auth`, `trustForwardHeader` always `false`), so a missing key, a key with an ACL, a listing and an `.acl.json` get the gate's one `404` page and never MinIO's error. `gate-pub-auth` is rendered whenever anonymous `pub/` is on, so turning this on changes routes only; the chart refuses `true` without anonymous `pub/` |
-| `oauth2Proxy.emailDomains` | `[example.com]` (example) | one `--email-domain` per entry of the deduplicated union with `googleDomains`; `--email-domain=*` is never rendered and an empty union is refused; an entry `*` is refused; also `GATE_MICROSOFT_DOMAINS` |
-| `googleDomains` | `[]` | lowercase exact Google domains allowed to sign in through Dex (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`, no wildcard, duplicates removed). Empty (default) disables the Google connector and every Google identity; non-empty renders the Google connector with `hostedDomains` = this list, adds the domains to the `--email-domain` union and renders `GATE_GOOGLE_DOMAINS` + `GATE_DEX_CONNECTOR_GOOGLE` |
+| `oauth2Proxy.emailDomains` | `[example.com]` (example) | one `--email-domain` per entry of the deduplicated union with `googleDomains`; `--email-domain=*` is rendered only with `googleAnyAccount` and an empty union is refused; an entry `*` is refused; also `GATE_MICROSOFT_DOMAINS` |
+| `googleDomains` | `[]` | lowercase exact Google domains allowed to sign in through Dex (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`, no wildcard, duplicates removed). Empty (default) disables the Google connector and every Google identity unless `googleAnyAccount` is true; non-empty renders the Google connector with `hostedDomains` = this list, adds the domains to the `--email-domain` union and renders `GATE_GOOGLE_DOMAINS` + `GATE_DEX_CONNECTOR_GOOGLE` |
 | `dex.image` | example digest-pinned `ghcr.io/pocharlies-org/artifacts-dex:v2.46.1` | required; refused without `@sha256:<64 lowercase hex>` (no tag-only or floating image); the image is built by `dex/Dockerfile` (see [Dex image](#dex-image)) |
 | `dex.connectors.microsoft.id` / `.name` / `.tenant` / `.clientID` | `microsoft` / `Microsoft` / example GUID / example id | Microsoft connector: id `^[a-z0-9][a-z0-9-]{0,31}$` required and distinct from the Google id; name displayed; `tenant` a fixed single-tenant directory GUID (`common`, `organizations`, `consumers` refused); `groupNameFormat: id` hard-coded; no `emailToLowercase`; `promptType: select_account`; no explicit scopes |
-| `dex.connectors.google.id` / `.name` / `.clientID` | `google` / `Google` / example id | required only when `googleDomains` is non-empty: one Google connector with `hostedDomains` = `googleDomains`, derived callback redirect URI, no groups/service account/`domainToAdminEmail`, no `promptType`, no explicit scopes |
+| `dex.connectors.google.id` / `.name` / `.clientID` | `google` / `Google` / example id | required only when Google is enabled: one Google connector with `hostedDomains` = `googleDomains` (none with `googleAnyAccount`), derived callback redirect URI, no groups/service account/`domainToAdminEmail`, `promptType` only with `googleAnyAccount`, no explicit scopes |
 | `dex.staticClientID` | example id | required; the single static client (oauth2-proxy) whose redirect URI is `https://<artifactsHost>/oauth2-artifacts/callback` and whose secret comes from `dex.secrets.staticClientSecretItem` |
 | `dex.secretStore.kind` / `.name` | `ClusterSecretStore` / example name | kind is `ClusterSecretStore` (default) or `SecretStore`; name required |
-| `dex.secrets.microsoftClientSecretItem` / `.staticClientSecretItem` / `.googleClientSecretItem` | example item names | secret store item names only (never values); Microsoft and static required, Google required only when `googleDomains` is non-empty; mapped to template keys `microsoft_client_secret` / `static_client_secret` / `google_client_secret` in the ExternalSecret `dex-secrets` (`creationPolicy: Owner`, `mergePolicy: Replace`, label `velero.io/exclude-from-backup: "true"`, single `config.yaml` key) |
+| `dex.secrets.microsoftClientSecretItem` / `.staticClientSecretItem` / `.googleClientSecretItem` | example item names | secret store item names only (never values); static required, Microsoft required unless its connector is disabled, Google required only when Google is enabled; mapped to template keys `microsoft_client_secret` / `static_client_secret` / `google_client_secret` in the ExternalSecret `dex-secrets` (`creationPolicy: Owner`, `mergePolicy: Replace`, label `velero.io/exclude-from-backup: "true"`, single `config.yaml` key) |
 | `dex.runAsUser` / `dex.runAsGroup` | `1001` / `1001` (example) | required whole numbers > 0 (from the pinned image config); explicit non-root `runAsUser`/`runAsGroup` (and `fsGroup`) of the Dex pod |
 | `dex.resources` | example requests/limits | required `requests` and `limits` with `cpu`, `memory` and `ephemeral-storage`; applied to the Dex Deployment alongside the pod hardening (`automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, no privilege escalation, drop ALL, seccomp `RuntimeDefault`, internal `/dex/healthz` probes only, directory Secret mount `/etc/dex` mode `0400`, no `subPath`/env/ConfigMap) |
 | `oauth2Proxy.trustedProxyIPs` | `[]` | one `--trusted-proxy-ip` per IP or CIDR (proxies allowed to set `X-Forwarded-*`); the flag exists from oauth2-proxy v7.15.2 (v7.15.5 or newer recommended; the example `image` is v7.15.6), so keep `image` at such a release |

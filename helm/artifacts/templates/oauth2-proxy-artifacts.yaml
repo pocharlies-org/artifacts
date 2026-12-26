@@ -1,6 +1,6 @@
 {{- /* The login proxy for the artifacts host: oauth2-proxy signs visitors in through the Dex
        broker rendered by dex.yaml (issuer https://<artifactsHost>/dex), which brokers the
-       Microsoft and (when googleDomains is non-empty) Google connectors. Service ids are
+       Microsoft (unless disabled) and Google (when enabled) connectors. Service ids are
        enforced per provider by artifact-gate (gate/gate.py) from each artifact's .acl.json;
        who may sign in at all is the --email-domain union below. Own prefix, redirect URL and
        cookie so its callback never lands on another proxy (and vice versa).
@@ -8,7 +8,7 @@
        Values (oauth2Proxy.*):
          emailDomains     one --email-domain per entry; unioned (deduplicated) with the
                           top-level googleDomains list; `*` is refused and an empty union is
-                          refused (--email-domain=* is never rendered)
+                          refused; --email-domain=* is rendered only with googleAnyAccount
          trustedProxyIPs  one --trusted-proxy-ip per entry (oauth2-proxy v7.15.5 or newer
                           recommended)
          extraArgs        appended after the chart's flags; only --allowed-group=<id> (non-empty)
@@ -44,7 +44,7 @@
 {{- $domains = list "*" }}
 {{- end }}
 {{- if not $domains }}
-{{- fail "oauth2Proxy.emailDomains and googleDomains are both empty: at least one sign-in domain is required (--email-domain=* is never rendered)" }}
+{{- fail "oauth2Proxy.emailDomains and googleDomains are both empty: at least one sign-in domain is required" }}
 {{- end }}
 {{- range $ip := $proxies }}
 {{- if not (regexMatch "^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$" (toString $ip)) }}
@@ -104,7 +104,7 @@ spec:
             # reaches the internal-only dex-internal-routes (never public)
             - --oidc-issuer-url=https://{{ .Values.artifactsHost }}/dex
             # oauth2Proxy.emailDomains + googleDomains (deduplicated): only accounts of these
-            # domains get a session (never `*`)
+            # domains get a session; `*` with googleAnyAccount
             {{- range $d := $domains }}
             - --email-domain={{ $d }}
             {{- end }}

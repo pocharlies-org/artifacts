@@ -13,7 +13,7 @@ cookieCsrfExpire: 1h        # login -> callback window (CSRF cookie)
 oidcPrompt: select_account  # show the account picker; avoids silent 403 on shared browsers
 
 # Domains allowed to obtain a Google identity through the Dex Google connector. [] (default)
-# disables the Google connector and every Google identity. Each entry is a lowercase exact
+# disables the Google connector and every Google identity unless googleAnyAccount is true. Each entry is a lowercase exact
 # domain (^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$), no wildcard,
 # duplicates removed; the same list feeds Dex hostedDomains, the oauth2-proxy --email-domain
 # union and the gate's GATE_GOOGLE_DOMAINS.
@@ -34,7 +34,7 @@ routes:
 oauth2Proxy:
   # Who may sign in at all (oauth2-proxy --email-domain): the deduplicated union of this list
   # and googleDomains. At least one domain must come from the two lists (the chart refuses an
-  # empty union, and --email-domain=* is never rendered). One --email-domain per entry
+  # empty union; --email-domain=* is rendered only with googleAnyAccount). One --email-domain per entry
   # (oauth2-proxy also reads `.example.com` and `*.example.com` as "any subdomain"); `*` is
   # refused. Example: [example.com, example.org].
   emailDomains: [example.com]
@@ -57,7 +57,7 @@ oauth2Proxy:
 
 # ---- Dex login broker ------------------------------------------------------------------
 # oauth2-proxy signs visitors in through Dex, which brokers the Microsoft connector and,
-# when googleDomains is non-empty, one Google connector. Every value below is an EXAMPLE
+# when googleDomains is non-empty or googleAnyAccount is true, one Google connector. Every value below is an EXAMPLE
 # placeholder: replace the image digest, connector ids/client ids, tenant, static client id
 # and secret store/item names with your own. No secret value belongs here: the three
 # secrets come from the ExternalSecret dex-secrets (read from your secret store), and the

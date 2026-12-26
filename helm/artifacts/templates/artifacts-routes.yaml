@@ -21,7 +21,7 @@
 {{- $hostMatch := include "artifacts.hostMatch" . }}
 {{- /* Dex browser allow-list (priority 350): auth chooser/connector start, callback and static/
        theme assets only, GET/HEAD only. The connector ids come from dex.connectors.*.id; the
-       Google id clause is omitted when googleDomains is empty. Operational Dex endpoints
+       Google id clause is omitted when Google is disabled. Operational Dex endpoints
        (/dex/token, /dex/keys, /.well-known/openid-configuration, /dex/userinfo, /dex/healthz,
        /dex/metrics, /dex/, /dex/approval) are never matched here: the internal face reaches
        them through dex-internal-routes; the public face keeps only artifacts-routes and

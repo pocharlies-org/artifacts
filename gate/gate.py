@@ -6,7 +6,7 @@ Role in the chain (Traefik IngressRoute `artifacts-routes`, ns minio):
 
     browser ──(session cookie)──► Traefik ──forwardAuth──► THIS GATE ──/auth──► oauth2-proxy
                                         │                                        (Dex session check)
-                                        └──(allowed)──► MinIO GET/HEAD, SigV4-signed by the gate
+                                        └──(allowed)──► MinIO GET/HEAD, SigV4-signed unless signing is off
                                                          (Authorization/X-Amz-* from the forwardAuth
                                                          answer; see upstream_auth_headers)
 
@@ -23,7 +23,8 @@ session's email header (`X-Auth-Request-Email`) and the Dex-issued id_token (`Au
     The id_token's `email` must be ASCII-equal to `X-Auth-Request-Email`, `email_verified` must
     be true, the email must be ASCII, pass the shared address grammar and carry no `#EXT#`, and
     its domain must be in that provider's configured domain list (`GATE_MICROSOFT_DOMAINS`,
-    `GATE_GOOGLE_DOMAINS`; an empty list disables that provider). Any missing, unknown,
+    `GATE_GOOGLE_DOMAINS`; an empty list disables that provider), except for Google with
+    `GATE_GOOGLE_ANY_ACCOUNT`. Any missing, unknown,
     mismatched, unverified or malformed value fails closed with the uniform 403 and a reason code
     in the log (`provider-missing`, `provider-unknown`, `token-email-mismatch`,
     `email-unverified`, `identity-malformed`, `domain-not-allowed`). A visitor header or an ACL
@@ -31,7 +32,7 @@ session's email header (`X-Auth-Request-Email`) and the Dex-issued id_token (`Au
   - A Microsoft session's identity is the ASCII-lowercased verified email (the bare Entra UPN;
     existing `.acl.json` entries keep matching unchanged). A Google session's identity is
     exactly `google:<ascii-lowercased-verified-email>`: it matches only that exact full-string
-    (ASCII-folded) entry in `users` and never a bare UPN entry, `owner`, `groups`, a `pub/`
+    (ASCII-folded) entry in `users` (GATE_ADMINS aside, below) and never a bare UPN entry, `owner`, `groups`, a `pub/`
     key or a `g/<slug>/` artifact. `owner` matching and `groups` (Entra object ids) stay
     Microsoft-only; a Microsoft session never matches a `google:` entry.
   - The gate decides against the ACL at the artifact's root (acl_key_for): `u/<run>/.acl.json`
@@ -87,11 +88,11 @@ publicExposure). Where that anonymous decision lives depends on the route:
   - otherwise: the route serves `pub/` straight from the store under its anonymous `pub/*` read
     policy, and the gate never sees those reads.
 
-`/_gate/auth` stays the signed-in decision: it never answers 200 without a valid session.
+`/_gate/auth` never answers 200 without a valid session, except for a public u/ artifact.
 
 Default plugin view (off unless GATE_DEFAULT_VIEW_PREFIX names a plugin route, docs/plugins.md §6):
-once a read is allowed, a signed-in visitor's top-level navigation (GET, Sec-Fetch-Dest: document,
-Sec-Fetch-Mode: navigate) to an .html/.htm artifact under u/, g/ or pub/, on PUBLIC_HOST, with no
+once a read is allowed (not as public), a signed-in visitor's top-level navigation (GET,
+Sec-Fetch-Dest: document, Sec-Fetch-Mode: navigate) to an .html/.htm artifact under u/, g/ or pub/, on PUBLIC_HOST, with no
 query, is answered 302 to <scheme>://PUBLIC_HOST<prefix><bucket>/<key> instead of being signed
 (default_view_location), while that plugin answers GET <prefix>healthz on its Service
 (DefaultViewHealth: probed every 5 s by a background thread, 1 s deadline; down or unknown means
@@ -133,8 +134,8 @@ public surface must not share a port):
 Plugin contract (docs/plugins.md): the gate is the single source of the authorization decision —
 plugins must call POST /_gate/plugin/authz (internal listener only, never routed publicly) instead
 of re-implementing decide(). It answers {allowed, reason, user:{id,name,anonymous},
-artifact:{key,expires,ttl}} using the one and only decide(). Anonymous visitors are allowed only
-for pub/ keys and only while GATE_ANONYMOUS_PUB_ENABLED is true. Keys under the plugin storage
+artifact:{key,expires,ttl}} using the one and only decide() plus public_allows. Anonymous visitors are
+allowed only for public u/ artifacts, and for pub/ keys while GATE_ANONYMOUS_PUB_ENABLED is true. Keys under the plugin storage
 prefix (GATE_PLUGIN_PREFIX, default "_plugins"), gate state (GATE_STATE_PREFIX) and `_mcp/`
 are never served on any route.
 
@@ -409,7 +410,8 @@ AUTH_LISTEN_PORT = int(_env("GATE_AUTH_PORT", "8081"))  # forwardAuth decision e
 
 # Per-provider identity configuration (see the module docstring identity contract).
 # GATE_MICROSOFT_DOMAINS: comma-separated lowercase domains; empty refuses every Microsoft session.
-# GATE_GOOGLE_DOMAINS: comma-separated lowercase domains; empty/unset disables Google identities.
+# GATE_GOOGLE_DOMAINS: comma-separated lowercase domains; empty/unset disables Google identities
+# unless GATE_GOOGLE_ANY_ACCOUNT is true.
 # Malformed, empty item, wildcard, non-domain or non-ASCII in either list refuses to start.
 MICROSOFT_DOMAINS = _parse_domain_list("GATE_MICROSOFT_DOMAINS",
                                        _env("GATE_MICROSOFT_DOMAINS", ""))
@@ -666,7 +668,7 @@ def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES,
     direct callers on the Microsoft rules). A Microsoft session matches bare owner/users entries
     and Entra group ids exactly as before, never a `google:` entry. A Google session (identity
     `google:<email>`) is allowed only by an exact full-string ASCII-fold match of that canonical
-    entry in `users`; it is refused before ACL matching on any `pub/` key, any `g/<slug>/`
+    entry in `users`, or as one of ADMINS on a u/ key; it is refused before ACL matching on any `pub/` key, any `g/<slug>/`
     artifact, an `owner` entry and anything that would rely on a groups claim."""
     if acl_key_for(key, pub_prefixes) is None:
         # no artifact root: no ACL can allow it, whatever objects exist (see acl_key_for)
@@ -1276,7 +1278,8 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
     decide() gave, for the log. Built from the SAME decide() the
     forwardAuth path uses — plugins must never re-implement the decision. `email` is the
     authenticated canonical identity (`google:<email>` for a Google session) or empty for
-    anonymous (the caller has already checked pub/ + GATE_ANONYMOUS_PUB_ENABLED); `provider` is
+    anonymous (the caller has already checked for a public artifact, or pub/ +
+    GATE_ANONYMOUS_PUB_ENABLED); `provider` is
     the authenticated provider passed through to decide(). `tags` is the object's tag set (ttl)
     and `last_modified` a unix timestamp: together they give the ILM expiry when the ACL has no
     `expires`, so plugins can delete their data when the artifact dies.
@@ -1926,7 +1929,8 @@ class GateHandler(BaseHTTPRequestHandler):
     #     google; a missing or unknown connector is refused (never defaulted to Microsoft).
     #   - the id_token `email` must be ASCII-equal to X-Auth-Request-Email, `email_verified` must
     #     be true, the email must be ASCII, pass parse_identity_address() and carry no `#EXT#`,
-    #     and its domain must be in the provider's configured domain list.
+    #     and its domain must be in the provider's configured domain list (except Google with
+    #     GATE_GOOGLE_ANY_ACCOUNT).
     #   - A 202 without X-Auth-Request-Email is a proxy contract break: fail closed with 500.
     #   - Every other missing/mismatched/unknown/malformed value is a uniform 403 identity
     #     refusal with a reason code in the log (provider-missing, provider-unknown,
@@ -2078,7 +2082,7 @@ class GateHandler(BaseHTTPRequestHandler):
             # dir listings, ACLs, gate state, plugin storage, traversal: never served
             return "bad_path", path, None
         # public is decided before any identity: no session is asked for
-        self._email, self._groups = "", []
+        self._email = ""
         if key.startswith("u/"):
             acl, err = read_acl(MINIO, key, now=int(time.time()))
             if not err and public_allows(key, acl, int(time.time())) and MINIO.head(key) == 200:
@@ -2127,7 +2131,7 @@ class GateHandler(BaseHTTPRequestHandler):
         verdict, key, _acl = self._authz_for(uri)
         if verdict == "allow":
             # the default plugin view (default_view_location): asked only now, after the read was
-            # allowed for this signed-in visitor, so every refusal below is the same answer as
+            # allowed, and only for a signed-in visitor, so every refusal below is the same answer as
             # with no default view; then its plugin's health (default_view_available, the
             # refresher's last result), and while it is down or unknown the read is served
             # plain. The redirect carries no signature.
@@ -2204,7 +2208,8 @@ class GateHandler(BaseHTTPRequestHandler):
         JSON {"artifact": "/<bucket>/<key>"} (default bucket: /artifacts/<key>) or form-encoded
         `artifact=`. Answers
         {allowed, reason, user:{id,name,anonymous}, artifact:{key,expires,ttl}} through the one
-        and only decide(). Anonymous visitors are allowed only for pub/ keys that pass
+        and only decide(), plus public_allows. Anonymous visitors are allowed only for public
+        u/ artifacts, and for pub/ keys that pass
         pub_key_refused (the anonymous edge's character list) and only while
         GATE_ANONYMOUS_PUB_ENABLED is true."""
         if method != "POST":

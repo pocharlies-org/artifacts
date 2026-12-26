@@ -25,7 +25,7 @@
                                     instead of sending DMs. */ -}}
 {{- $sso := .Values.namespaces.sso }}
 {{- /* Per-provider identity checks (gate/gate.py): the Microsoft domain list comes from
-       oauth2Proxy.emailDomains, the Google list from googleDomains (empty disables Google),
+       oauth2Proxy.emailDomains, the Google list from googleDomains (empty disables Google unless googleAnyAccount),
        and the closed Dex connector-id map from dex.connectors.*.id (the Google id only when
        Google is enabled). */ -}}
 {{- $opRaw := .Values.oauth2Proxy | default dict }}

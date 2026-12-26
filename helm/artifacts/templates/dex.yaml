@@ -4,9 +4,9 @@
 
        Values (dex.*): image (required, @sha256:<64hex>), staticClientID, secretStore.kind
        (default ClusterSecretStore) / .name, secrets.{microsoft,static}ClientSecretItem (and
-       googleClientSecretItem when googleDomains is non-empty), connectors.microsoft.{id,name,
+       googleClientSecretItem when Google is enabled), connectors.microsoft.{id,name,
        tenant,clientID} (tenant a fixed GUID; groupNameFormat id is hard-coded),
-       connectors.google.{id,name,clientID} when googleDomains is non-empty, runAsUser/
+       connectors.google.{id,name,clientID} when Google is enabled, runAsUser/
        runAsGroup (whole numbers > 0), resources (requests/limits cpu, memory,
        ephemeral-storage). googleDomains lives at the top level (values.yaml).
 

@@ -17,7 +17,7 @@ runs), the Dex login broker (digest-pinned image, issuer/redirect derivation, th
 connector config shapes and guards, pod hardening, the single-config ExternalSecret
 dex-secrets with mergePolicy Replace and directory mount, internal-only dex-internal-routes,
 the browser route allow-list on artifacts-routes, gate per-provider domain/connector env,
---email-domain union with never `*`, cookie/session flags unchanged, oidcIssuer removed and
+--email-domain union (`*` only with googleAnyAccount), cookie/session flags unchanged, oidcIssuer removed and
 refused), the names written into Traefik rules: artifactsHost, artifactsExtraHosts and
 plugins[].pathPrefix (a safe charset only, so a backtick can never rewrite a rule),
 minio.bucket (an S3 bucket name only, for the same reason), the gate's request-access
