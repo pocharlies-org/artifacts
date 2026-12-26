@@ -21,7 +21,7 @@
 {{- $hostMatch := include "artifacts.hostMatch" . }}
 {{- /* Dex browser allow-list (priority 350): auth chooser/connector start, callback and static/
        theme assets only, GET/HEAD only. The connector ids come from dex.connectors.*.id; the
-       Google id clause is omitted when googleDomains is empty. Operational Dex endpoints
+       Google id clause is omitted when Google is disabled. Operational Dex endpoints
        (/dex/token, /dex/keys, /.well-known/openid-configuration, /dex/userinfo, /dex/healthz,
        /dex/metrics, /dex/, /dex/approval) are never matched here: the internal face reaches
        them through dex-internal-routes; the public face keeps only artifacts-routes and
@@ -49,7 +49,9 @@
 {{- end }}
 {{- $dexGoogleID := $dexGoogle.id | default "" }}
 {{- $googleRaw := .Values.googleDomains | default list }}
-{{- $dexGoogleEnabled := and (kindIs "slice" $googleRaw) (gt (len $googleRaw) 0) }}
+{{- $dexGoogleEnabled := or (eq (include "artifacts.flag" (list "googleAnyAccount" .Values.googleAnyAccount)) "true") (and (kindIs "slice" $googleRaw) (gt (len $googleRaw) 0)) }}
+{{- $msEnabled := ne (toString $dexMicrosoft.enabled) "false" }}
+{{- $routes := eq (include "artifacts.flag" (list "routes.enabled" .Values.routes.enabled)) "true" }}
 {{- /* Edge block: a request carrying the unsigned-payload trailer sha256 or a snowball extract
        header matches no MinIO-backed rule (MinIO 400s on them anyway). Rule 1 (the gate's 405)
        is not MinIO-backed and is left as it is. */ -}}
@@ -71,6 +73,7 @@
 {{- if and $pubViaGate (not .Values.artifactsGate.anonymousPubEnabled) }}
   {{- fail "artifacts-routes: artifactsGate.anonymousPubThroughGate=true needs artifactsGate.anonymousPubEnabled=true (it says where the anonymous pub/ read is decided)." }}
 {{- end }}
+{{- if $routes }}
 ---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
@@ -192,7 +195,7 @@ spec:
     - kind: Rule
       priority: 350
       match: >-
-        {{ $hostMatch }} && (Method(`GET`) || Method(`HEAD`)) && (Path(`/dex/auth`) || Path(`/dex/auth/{{ $dexMicrosoftID }}`){{ if $dexGoogleEnabled }} || Path(`/dex/auth/{{ $dexGoogleID }}`){{ end }} || Path(`/dex/callback`) || PathRegexp(`^/dex/static/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`) || PathRegexp(`^/dex/theme/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`))
+        {{ $hostMatch }} && (Method(`GET`) || Method(`HEAD`)) && (Path(`/dex/auth`){{ if $msEnabled }} || Path(`/dex/auth/{{ $dexMicrosoftID }}`){{ end }}{{ if $dexGoogleEnabled }} || Path(`/dex/auth/{{ $dexGoogleID }}`){{ end }} || Path(`/dex/callback`) || PathRegexp(`^/dex/static/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`) || PathRegexp(`^/dex/theme/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`))
       services:
         - {name: dex, namespace: {{ $sso }}, port: 5556}
     # 6. oauth2-proxy browser endpoints for this host: an ALLOW-LIST, nothing else under the
@@ -216,3 +219,4 @@ spec:
         || PathRegexp(`^/oauth2-artifacts/static/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`))
       services:
         - {name: oauth2-proxy-artifacts, namespace: {{ $sso }}, port: 4180}
+{{- end }}

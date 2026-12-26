@@ -6,7 +6,7 @@ Role in the chain (Traefik IngressRoute `artifacts-routes`, ns minio):
 
     browser ──(session cookie)──► Traefik ──forwardAuth──► THIS GATE ──/auth──► oauth2-proxy
                                         │                                        (Dex session check)
-                                        └──(allowed)──► MinIO GET/HEAD, SigV4-signed by the gate
+                                        └──(allowed)──► MinIO GET/HEAD, SigV4-signed unless signing is off
                                                          (Authorization/X-Amz-* from the forwardAuth
                                                          answer; see upstream_auth_headers)
 
@@ -23,7 +23,8 @@ session's email header (`X-Auth-Request-Email`) and the Dex-issued id_token (`Au
     The id_token's `email` must be ASCII-equal to `X-Auth-Request-Email`, `email_verified` must
     be true, the email must be ASCII, pass the shared address grammar and carry no `#EXT#`, and
     its domain must be in that provider's configured domain list (`GATE_MICROSOFT_DOMAINS`,
-    `GATE_GOOGLE_DOMAINS`; an empty list disables that provider). Any missing, unknown,
+    `GATE_GOOGLE_DOMAINS`; an empty list disables that provider), except for Google with
+    `GATE_GOOGLE_ANY_ACCOUNT`. Any missing, unknown,
     mismatched, unverified or malformed value fails closed with the uniform 403 and a reason code
     in the log (`provider-missing`, `provider-unknown`, `token-email-mismatch`,
     `email-unverified`, `identity-malformed`, `domain-not-allowed`). A visitor header or an ACL
@@ -31,7 +32,7 @@ session's email header (`X-Auth-Request-Email`) and the Dex-issued id_token (`Au
   - A Microsoft session's identity is the ASCII-lowercased verified email (the bare Entra UPN;
     existing `.acl.json` entries keep matching unchanged). A Google session's identity is
     exactly `google:<ascii-lowercased-verified-email>`: it matches only that exact full-string
-    (ASCII-folded) entry in `users` and never a bare UPN entry, `owner`, `groups`, a `pub/`
+    (ASCII-folded) entry in `users` (GATE_ADMINS aside, below) and never a bare UPN entry, `owner`, `groups`, a `pub/`
     key or a `g/<slug>/` artifact. `owner` matching and `groups` (Entra object ids) stay
     Microsoft-only; a Microsoft session never matches a `google:` entry.
   - The gate decides against the ACL at the artifact's root (acl_key_for): `u/<run>/.acl.json`
@@ -40,7 +41,13 @@ session's email header (`X-Auth-Request-Email`) and the Dex-issued id_token (`Au
 
     { "owner": "<UPN>", "users": ["<UPN>" | "google:<email>", ...],
       "groups": ["<entra object id>", ...],
-      "expires": "YYYY-MM-DD" | ISO datetime | null }
+      "expires": "YYYY-MM-DD" | ISO datetime | null,
+      "public": true | false }
+
+  - `"public": true` on a u/ artifact opens it to anyone, with no session, until it expires
+    (public_allows). A `public` that is not a boolean makes the ACL unusable.
+  - A Google account in GATE_ADMINS reads every u/ artifact until it expires, and gets 404
+    for a u/ object that does not exist.
 
   - ACL allows: owner (Microsoft only), any UPN in `users` for a Microsoft session, any
     canonical `google:<email>` entry in `users` for a Google session, and any member of any
@@ -81,11 +88,11 @@ publicExposure). Where that anonymous decision lives depends on the route:
   - otherwise: the route serves `pub/` straight from the store under its anonymous `pub/*` read
     policy, and the gate never sees those reads.
 
-`/_gate/auth` stays the signed-in decision: it never answers 200 without a valid session.
+`/_gate/auth` never answers 200 without a valid session, except for a public u/ artifact.
 
 Default plugin view (off unless GATE_DEFAULT_VIEW_PREFIX names a plugin route, docs/plugins.md §6):
-once a read is allowed, a signed-in visitor's top-level navigation (GET, Sec-Fetch-Dest: document,
-Sec-Fetch-Mode: navigate) to an .html/.htm artifact under u/, g/ or pub/, on PUBLIC_HOST, with no
+once a read is allowed (not as public), a signed-in visitor's top-level navigation (GET,
+Sec-Fetch-Dest: document, Sec-Fetch-Mode: navigate) to an .html/.htm artifact under u/, g/ or pub/, on PUBLIC_HOST, with no
 query, is answered 302 to <scheme>://PUBLIC_HOST<prefix><bucket>/<key> instead of being signed
 (default_view_location), while that plugin answers GET <prefix>healthz on its Service
 (DefaultViewHealth: probed every 5 s by a background thread, 1 s deadline; down or unknown means
@@ -127,8 +134,8 @@ public surface must not share a port):
 Plugin contract (docs/plugins.md): the gate is the single source of the authorization decision —
 plugins must call POST /_gate/plugin/authz (internal listener only, never routed publicly) instead
 of re-implementing decide(). It answers {allowed, reason, user:{id,name,anonymous},
-artifact:{key,expires,ttl}} using the one and only decide(). Anonymous visitors are allowed only
-for pub/ keys and only while GATE_ANONYMOUS_PUB_ENABLED is true. Keys under the plugin storage
+artifact:{key,expires,ttl}} using the one and only decide() plus public_allows. Anonymous visitors are
+allowed only for public u/ artifacts, and for pub/ keys while GATE_ANONYMOUS_PUB_ENABLED is true. Keys under the plugin storage
 prefix (GATE_PLUGIN_PREFIX, default "_plugins"), gate state (GATE_STATE_PREFIX) and `_mcp/`
 are never served on any route.
 
@@ -293,14 +300,29 @@ BUCKET_PATH = "/" + BUCKET.strip("/") + "/"  # bucket public path prefix (path-s
 MINIO_ENDPOINT = _env("MINIO_ENDPOINT", "http://minio-s3.minio.svc.cluster.local:9000")
 MINIO_ACCESS_KEY = _env("MINIO_ACCESS_KEY", required=True)   # gate user: ACL/state work
 MINIO_SECRET_KEY = _env("MINIO_SECRET_KEY", required=True)
+
+
+def _bool_env(name, default):
+    """`true` or `false` from the environment (default when unset or empty); the gate refuses to
+    start on anything else."""
+    raw = _env(name, "") or ("true" if default else "false")
+    if raw not in ("true", "false"):
+        raise RuntimeError(f"{name} must be true or false, got {raw!r}")
+    return raw == "true"
+
+
+S3_REGION = _env("GATE_S3_REGION", "") or "us-east-1"
+# false: an allowed read is answered without S3 signature headers, because the upstream the proxy
+# reads from needs none; no read-signing user is needed then. The refusals stay.
+UPSTREAM_SIGNING = _bool_env("GATE_UPSTREAM_SIGNING", True)
 # Read-signing user: signs ONLY the forwarded artifact reads (upstream_auth_headers). Its S3
 # policy is s3:GetObject on the bucket with an explicit Deny on _gate/*, _plugins/* and every
 # .acl.json, nothing else, so a signature that leaks or is replayed can only read what a reader
 # of the artifact could read anyway. It must be a different user from MINIO_ACCESS_KEY (the gate
 # user can write ACLs and state); the gate refuses to start otherwise.
-READ_ACCESS_KEY = _env("GATE_READ_ACCESS_KEY", required=True)
-READ_SECRET_KEY = _env("GATE_READ_SECRET_KEY", required=True)
-if READ_ACCESS_KEY == MINIO_ACCESS_KEY:
+READ_ACCESS_KEY = _env("GATE_READ_ACCESS_KEY", required=UPSTREAM_SIGNING)
+READ_SECRET_KEY = _env("GATE_READ_SECRET_KEY", required=UPSTREAM_SIGNING)
+if UPSTREAM_SIGNING and READ_ACCESS_KEY == MINIO_ACCESS_KEY:
     raise RuntimeError("GATE_READ_ACCESS_KEY must be a dedicated read-signing user, "
                        "not the gate user MINIO_ACCESS_KEY")
 OAUTH2_AUTH_URL = _env("OAUTH2_AUTH_URL", required=True)  # oauth2-proxy /auth of the artifacts proxy
@@ -388,7 +410,8 @@ AUTH_LISTEN_PORT = int(_env("GATE_AUTH_PORT", "8081"))  # forwardAuth decision e
 
 # Per-provider identity configuration (see the module docstring identity contract).
 # GATE_MICROSOFT_DOMAINS: comma-separated lowercase domains; empty refuses every Microsoft session.
-# GATE_GOOGLE_DOMAINS: comma-separated lowercase domains; empty/unset disables Google identities.
+# GATE_GOOGLE_DOMAINS: comma-separated lowercase domains; empty/unset disables Google identities
+# unless GATE_GOOGLE_ANY_ACCOUNT is true.
 # Malformed, empty item, wildcard, non-domain or non-ASCII in either list refuses to start.
 MICROSOFT_DOMAINS = _parse_domain_list("GATE_MICROSOFT_DOMAINS",
                                        _env("GATE_MICROSOFT_DOMAINS", ""))
@@ -406,6 +429,29 @@ if DEX_CONNECTOR_MICROSOFT:
     DEX_CONNECTOR_PROVIDERS[DEX_CONNECTOR_MICROSOFT] = "microsoft"
 if DEX_CONNECTOR_GOOGLE:
     DEX_CONNECTOR_PROVIDERS[DEX_CONNECTOR_GOOGLE] = "google"
+# true: a verified Google account of any domain gets a session (GATE_GOOGLE_DOMAINS is not
+# consulted); what it may read is still each artifact's list.
+GOOGLE_ANY_ACCOUNT = _bool_env("GATE_GOOGLE_ANY_ACCOUNT", False)
+
+
+def _parse_admins(raw):
+    """The canonical Google identities of a comma-separated GATE_ADMINS value; '' is empty."""
+    out = set()
+    for item in raw.split(",") if raw else ():
+        address = parse_identity_address(item)          # no '#', so never a guest identity
+        if address is None:
+            raise RuntimeError(f"GATE_ADMINS must be a comma-separated list of emails, got {raw!r}")
+        out.add("google:" + address)
+    return frozenset(out)
+
+
+# Google accounts that may read every u/ artifact (never past its expiry).
+ADMINS = _parse_admins(_env("GATE_ADMINS", ""))
+# true: a visitor without a session is sent to sign_in with the short address as the way back
+# (short_path), for hosts whose route rewrites /<name> to the object path.
+SHORT_URLS = _bool_env("GATE_SHORT_URLS", False)
+# false: no access requests: /_gate/request|approve|deny are 404 and the deny page has no button.
+REQUEST_ACCESS = _bool_env("GATE_REQUEST_ACCESS", True)
 
 def _load_hmac_key(b64, path):
     """Load the HMAC key from base64 env (HMAC_KEY_B64) or a file (HMAC_KEY_FILE).
@@ -622,7 +668,7 @@ def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES,
     direct callers on the Microsoft rules). A Microsoft session matches bare owner/users entries
     and Entra group ids exactly as before, never a `google:` entry. A Google session (identity
     `google:<email>`) is allowed only by an exact full-string ASCII-fold match of that canonical
-    entry in `users`; it is refused before ACL matching on any `pub/` key, any `g/<slug>/`
+    entry in `users`, or as one of ADMINS on a u/ key; it is refused before ACL matching on any `pub/` key, any `g/<slug>/`
     artifact, an `owner` entry and anything that would rely on a groups claim."""
     if acl_key_for(key, pub_prefixes) is None:
         # no artifact root: no ACL can allow it, whatever objects exist (see acl_key_for)
@@ -639,13 +685,16 @@ def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES,
             return False, "google-denied:pub"
         if key.startswith("g/"):
             return False, "google-denied:group-artifact"
+        admin = ident in ADMINS and key.startswith("u/")
         if acl is None:
-            return False, "google-denied:not-listed"
+            return (True, "admin") if admin else (False, "google-denied:not-listed")
         if not isinstance(acl, dict):
             return False, "bad-acl"
         exp = _parse_expires(acl.get("expires"))
         if exp is not None and now > exp:
             return False, "expired"
+        if admin:
+            return True, "admin"
         owner = acl.get("owner")
         if isinstance(owner, str) and ident == _ascii_fold(owner):
             return False, "google-denied:owner"
@@ -690,6 +739,43 @@ def decide(user_email, user_groups, key, acl, now, pub_prefixes=PUB_PREFIXES,
         if ug & acl_groups:
             return True, "group"
     return False, "not-listed"
+
+
+def public_allows(key, acl, now):
+    """True when anyone, signed in or not, may read `key`: a u/ artifact whose ACL says
+    `"public": true` and has not expired. The caller checks that the object exists."""
+    if not key.startswith("u/") or acl_key_for(key) is None:
+        return False
+    if not isinstance(acl, dict) or acl.get("public") is not True:
+        return False
+    exp = _parse_expires(acl.get("expires"))
+    return exp is None or now <= exp
+
+
+def short_path(key):
+    """The short address of a u/ key: `u/N/index.html` is `/N`, any other `u/N/F` is `/N/F`.
+    None for a key outside a u/ artifact."""
+    if not key.startswith("u/") or acl_key_for(key) is None:
+        return None
+    name, rest = key[len("u/"):].split("/", 1)
+    return "/" + urllib.parse.quote(name if rest == "index.html" else f"{name}/{rest}", safe="/")
+
+
+def return_path(path):
+    """Where a visitor who has to change session comes back to: the short address when
+    GATE_SHORT_URLS is on and `path` has one, else `path` as requested."""
+    if SHORT_URLS:
+        key = key_from_path(path)
+        short = short_path(key) if key is not None else None
+        if short:
+            return short
+    return path
+
+
+def proxy_url(action, path):
+    """The login proxy's sign_in or sign_out page on PUBLIC_HOST, coming back to `path`."""
+    return (f"https://{PUBLIC_HOST}/oauth2-artifacts/{action}?rd="
+            + urllib.parse.quote(f"https://{PUBLIC_HOST}{path}", safe=""))
 
 
 def artifact_root_path(artifact_path):
@@ -830,9 +916,19 @@ def upstream_auth_headers(method, host, uri, access_key, secret_key, amzdate=Non
         if pairs is None:
             return None
     h = sigv4_headers(method, host, urllib.parse.unquote(path), pairs, None, b"",
-                      access_key, secret_key, amzdate=amzdate)
+                      access_key, secret_key, region=S3_REGION, amzdate=amzdate)
     return {"Authorization": h["Authorization"], "X-Amz-Date": h["x-amz-date"],
             "X-Amz-Content-Sha256": h["x-amz-content-sha256"]}
+
+
+def allowed_read_headers(method, host, uri):
+    """The headers of a forwardAuth ALLOW: the signature of the upstream read, or none with
+    GATE_UPSTREAM_SIGNING off. None refuses the read, on the same URIs either way."""
+    signed = upstream_auth_headers(method, host, uri, READ_ACCESS_KEY or "",
+                                   READ_SECRET_KEY or "")
+    if signed is None or UPSTREAM_SIGNING:
+        return signed
+    return {}
 
 
 # Request headers the visitor must never send on a forwarded read: MinIO acts on x-amz-* and
@@ -1182,7 +1278,8 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
     decide() gave, for the log. Built from the SAME decide() the
     forwardAuth path uses — plugins must never re-implement the decision. `email` is the
     authenticated canonical identity (`google:<email>` for a Google session) or empty for
-    anonymous (the caller has already checked pub/ + GATE_ANONYMOUS_PUB_ENABLED); `provider` is
+    anonymous (the caller has already checked for a public artifact, or pub/ +
+    GATE_ANONYMOUS_PUB_ENABLED); `provider` is
     the authenticated provider passed through to decide(). `tags` is the object's tag set (ttl)
     and `last_modified` a unix timestamp: together they give the ILM expiry when the ACL has no
     `expires`, so plugins can delete their data when the artifact dies.
@@ -1196,6 +1293,8 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
     """
     anonymous = not email
     allowed, reason = decide(email, groups, key, acl, now, provider=provider)
+    if not allowed and head_status == 200 and public_allows(key, acl, now):
+        allowed, reason = True, "public"
     detail = reason
     if not allowed and reason == "expired":
         live_acl = {k: v for k, v in acl.items() if k != "expires"}
@@ -1207,7 +1306,7 @@ def plugin_authz_decision_detail(email, groups, key, acl, now, head_status, tags
         # same no-existence-leak rule as forwardAuth: "allowed but not there" answers as denied
         allowed, reason = False, "object-missing"
         detail = reason
-    if allowed and anonymous:
+    if allowed and anonymous and reason != "public":
         reason = "pub: anonymous (anonymous-pub enabled)"
     if not allowed and reason not in ("expired", "object-missing"):
         reason = DENIED_REASON
@@ -1348,7 +1447,8 @@ def _derive_session_identity(hdrs):
     if addr is None:
         return None, provider, "identity-malformed"
     domains = GOOGLE_DOMAINS if provider == "google" else MICROSOFT_DOMAINS
-    if addr.rsplit("@", 1)[1] not in domains:
+    any_account = provider == "google" and GOOGLE_ANY_ACCOUNT
+    if not any_account and addr.rsplit("@", 1)[1] not in domains:
         return None, provider, "domain-not-allowed"
     if provider == "google":
         identity = canonical_google_identity(addr)
@@ -1568,6 +1668,8 @@ PAGE_CSS = ("body{font-family:system-ui,sans-serif;max-width:640px;margin:4rem a
             "button{font:inherit;padding:.5rem 1rem;border-radius:6px;border:1px solid #444;"
             "background:#1a73e8;color:#fff;cursor:pointer;margin-right:.5rem}"
             ".muted{color:#666;font-size:.9rem}")
+# Added on the pages that offer another account: a link with a 44 px target.
+ACCOUNT_CSS = ".act{display:inline-flex;align-items:center;min-height:44px;color:#1558b0}"
 # frame-ancestors (not covered by default-src) and X-Frame-Options: no gate page, the
 # "Request access" and "Confirm" forms included, can be framed by another site.
 PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
@@ -1827,7 +1929,8 @@ class GateHandler(BaseHTTPRequestHandler):
     #     google; a missing or unknown connector is refused (never defaulted to Microsoft).
     #   - the id_token `email` must be ASCII-equal to X-Auth-Request-Email, `email_verified` must
     #     be true, the email must be ASCII, pass parse_identity_address() and carry no `#EXT#`,
-    #     and its domain must be in the provider's configured domain list.
+    #     and its domain must be in the provider's configured domain list (except Google with
+    #     GATE_GOOGLE_ANY_ACCOUNT).
     #   - A 202 without X-Auth-Request-Email is a proxy contract break: fail closed with 500.
     #   - Every other missing/mismatched/unknown/malformed value is a uniform 403 identity
     #     refusal with a reason code in the log (provider-missing, provider-unknown,
@@ -1844,6 +1947,7 @@ class GateHandler(BaseHTTPRequestHandler):
         Only headers from THIS response are trusted; incoming X-Auth-Request-* are ignored."""
         self._display_name = None
         self._provider = None
+        self._refused_email = None      # the proxy's email of a session the gate refuses
         # PUBLIC_HOST is used here on purpose: the gate talks to the proxy over the cluster
         # network and oauth2-proxy validates rd=/redirect against its own --whitelist-domain, so
         # the Host it sees must be the configured artifacts host, not whatever the visitor asked
@@ -1883,6 +1987,7 @@ class GateHandler(BaseHTTPRequestHandler):
         identity, provider, reason = _derive_session_identity(hdrs)
         if reason is not None:
             _log_identity_refusal(reason, provider, raw_email)
+            self._refused_email = raw_email
             return None, [], 403
         # display name for the plugin authz answer (never identity; see the helper)
         self._provider = provider
@@ -1901,43 +2006,65 @@ class GateHandler(BaseHTTPRequestHandler):
         return self._authenticate(timeout=SIGNED_IN_TIMEOUT)[2] is None
 
     # -- pages ---------------------------------------------------------------------
-    def _page(self, title, body, status=200):
-        return (f"<!doctype html><meta charset=utf-8><title>{html.escape(title)}</title>"
-                f"<style>{PAGE_CSS}</style><h1>{html.escape(title)}</h1>{body}")
+    def _page(self, title, body, css=""):
+        return ("<!doctype html><html lang=en><meta charset=utf-8>"
+                "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+                f"<title>{html.escape(title)}</title>"
+                f"<style>{PAGE_CSS}{css}</style><h1>{html.escape(title)}</h1>{body}")
+
+    def _account_page(self, title, lead, advice, back):
+        """A page of a session that may not go on: `lead`, the account it is signed in with (when
+        there is one), `advice` and a link that signs out and comes back to `back`. lead and
+        advice are HTML. It depends on the session and the address, never on what exists."""
+        email = getattr(self, "_refused_email", None) or getattr(self, "_email", None) or ""
+        email = email.removeprefix("google:")
+        who = f"<p>You are signed in as <b>{html.escape(email)}</b>.</p>" if email else ""
+        link = html.escape(proxy_url("sign_out", back), quote=True)
+        return self._page(title, f"{lead}{who}{advice}"
+                                 f"<p><a class=act href=\"{link}\">Use another account</a></p>"
+                                 f"<p class=muted>artifact-gate</p>", css=ACCOUNT_CSS)
+
+    def _no_access(self, path, advice):
+        shown = html.escape(return_path(path), quote=True)
+        return self._account_page("Access required",
+                                  f"<p>You do not have access to <code>{shown}</code>.</p>",
+                                  advice, return_path(path))
 
     def _deny_page(self, artifact):
+        if not REQUEST_ACCESS:
+            return self._no_access(artifact, (
+                "<p>If it was shared with another of your emails, use that account. If not, ask "
+                "whoever sent you the link to add this one.</p>"))
         art = html.escape(artifact, quote=True)
         csrf = make_csrf(self._email, artifact, _KEY, int(time.time()))
-        return self._page("Access required", (
-            f"<p>You do not have access to <code>{art}</code>.</p>"
+        return self._no_access(artifact, (
             f"<p>If you need it, you can ask the artifact's owner for access.</p>"
             f"<form method=POST action=https://{PUBLIC_HOST}/_gate/request>"
             f"<input type=hidden name=csrf value=\"{html.escape(csrf, quote=True)}\">"
             f"<input type=hidden name=artifact value=\"{art}\">"
-            f"<button type=submit>Request access</button></form>"
-            f"<p class=muted>artifact-gate</p>"), status=403)
+            f"<button type=submit>Request access</button></form>"))
 
     def _no_artifact_page(self, path):
         # a key with no artifact root (acl_key_for is None): no ACL, so no owner to ask. The
         # answer depends on the shape of the path only, never on what exists.
-        return self._page("Access required", (
-            f"<p>You do not have access to <code>{html.escape(path, quote=True)}</code>.</p>"
-            f"<p>This address is not inside a published artifact, so there is no owner to "
-            f"ask for access.</p><p class=muted>artifact-gate</p>"))
+        return self._no_access(path, (
+            "<p>This address is not inside a published artifact, so there is no owner to "
+            "ask for access.</p>"))
 
     def _pub_denied_page(self, path):
         # a pub/ key a signed-in visitor may not open (missing, or a stray ACL that does not
         # list them): the same page either way, and no request form, since pub/ takes no
         # access requests (the gate never writes a pub/ ACL)
-        return self._page("Access required", (
-            f"<p>You do not have access to <code>{html.escape(path, quote=True)}</code>.</p>"
-            f"<p>This is a public (<code>pub/</code>) address: access to it cannot be "
-            f"requested.</p><p class=muted>artifact-gate</p>"))
+        return self._no_access(path, (
+            "<p>This is a public (<code>pub/</code>) address: access to it cannot be "
+            "requested.</p>"))
 
-    def _refused_page(self):
+    def _refused_page(self, path):
         # the same page for every key and endpoint: it depends on the identity only
-        return self._page("Access refused", "<p>This account cannot open artifacts here.</p>"
-                                            "<p class=muted>artifact-gate</p>")
+        self._email = None      # never a previous request's account on a kept-alive connection
+        return self._account_page("Access refused",
+                                  "<p>This account cannot open artifacts here.</p>", "",
+                                  return_path(path))
 
     # -- forwardAuth ---------------------------------------------------------------
     def _authz_for(self, uri):
@@ -1954,6 +2081,13 @@ class GateHandler(BaseHTTPRequestHandler):
         if _bad_key(key):
             # dir listings, ACLs, gate state, plugin storage, traversal: never served
             return "bad_path", path, None
+        # public is decided before any identity: no session is asked for
+        self._email = ""
+        if key.startswith("u/"):
+            acl, err = read_acl(MINIO, key, now=int(time.time()))
+            if not err and public_allows(key, acl, int(time.time())) and MINIO.head(key) == 200:
+                LOG.info("authz key=%s allowed=True reason=public", key)
+                return "allow", key, acl
         email, groups, status = self._authenticate()
         if status == 401:
             return "unauth_401", key, None
@@ -1963,6 +2097,9 @@ class GateHandler(BaseHTTPRequestHandler):
             return "unauth_500", key, None
         self._email, self._groups = email, groups
         provider = self._provider
+        if email in ADMINS and key.startswith("u/") and MINIO.head(key) == 404:
+            # an administrator already sees every artifact: tell them it is not there
+            return "bad_path", path, None
         acl, err = read_acl(MINIO, key, now=int(time.time()))
         if err:
             LOG.error("acl read failed for %s: %s — denying (fail closed)", key, err)
@@ -1994,27 +2131,31 @@ class GateHandler(BaseHTTPRequestHandler):
         verdict, key, _acl = self._authz_for(uri)
         if verdict == "allow":
             # the default plugin view (default_view_location): asked only now, after the read was
-            # allowed for this signed-in visitor, so every refusal below is the same answer as
+            # allowed, and only for a signed-in visitor, so every refusal below is the same answer as
             # with no default view; then its plugin's health (default_view_available, the
             # refresher's last result), and while it is down or unknown the read is served
             # plain. The redirect carries no signature.
             loc = default_view_location(method, uri, key, self.headers)
-            if loc is not None and default_view_available():
+            if loc is not None and self._email and default_view_available():
                 LOG.info("authz user=%s key=%s default view -> %s", self._email, key, loc)
                 return self._send(302, b"", "text/plain", extra={"Location": loc})
             # the proxy's upstream read is signed by the gate (see upstream_auth_headers); the
             # Host is the one the proxy will pass through to MinIO
             host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host")
                     or PUBLIC_HOST).split(",")[0].strip()
-            sig = upstream_auth_headers(method, host, uri, READ_ACCESS_KEY, READ_SECRET_KEY)
+            sig = allowed_read_headers(method, host, uri)
             if sig is None:
                 LOG.warning("forwardAuth: query not on the allow-list refused: %s", uri)
                 return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
             return self._send(200, b"ok", "text/plain", extra=sig)
         if verdict == "unauth_401":
+            short = short_path(key) if SHORT_URLS else None
+            if short:
+                return self._send(302, b"", "text/plain",
+                                  extra={"Location": proxy_url("sign_in", short)})
             return self._send(401, b"login required", "text/plain")   # errors middleware -> 302 sign_in
         if verdict == "refused":
-            return self._send(403, self._refused_page())
+            return self._send(403, self._refused_page(split_forwarded_uri(uri)[0]))
         if verdict == "unauth_500":
             return self._send(500, b"identity backend error", "text/plain")
         if verdict == "bad_path":
@@ -2048,7 +2189,7 @@ class GateHandler(BaseHTTPRequestHandler):
         if allowed:
             host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host")
                     or PUBLIC_HOST).split(",")[0].strip()
-            sig = upstream_auth_headers(method, host, uri, READ_ACCESS_KEY, READ_SECRET_KEY)
+            sig = allowed_read_headers(method, host, uri)
             if sig is not None:
                 loc = default_view_location(method, uri, key, self.headers)
                 if loc is not None and default_view_available() and self._signed_in():
@@ -2067,7 +2208,8 @@ class GateHandler(BaseHTTPRequestHandler):
         JSON {"artifact": "/<bucket>/<key>"} (default bucket: /artifacts/<key>) or form-encoded
         `artifact=`. Answers
         {allowed, reason, user:{id,name,anonymous}, artifact:{key,expires,ttl}} through the one
-        and only decide(). Anonymous visitors are allowed only for pub/ keys that pass
+        and only decide(), plus public_allows. Anonymous visitors are allowed only for public
+        u/ artifacts, and for pub/ keys that pass
         pub_key_refused (the anonymous edge's character list) and only while
         GATE_ANONYMOUS_PUB_ENABLED is true."""
         if method != "POST":
@@ -2108,7 +2250,13 @@ class GateHandler(BaseHTTPRequestHandler):
         if status == 500:
             return self._send(500, json.dumps({"error": "identity backend error"}),
                               "application/json")
-        if status == 403:
+        public = False
+        if key.startswith("u/"):
+            # a public artifact answers every visitor, as forwardAuth does
+            acl, err = read_acl(MINIO, key, now=int(time.time()))
+            public = (not err and public_allows(key, acl, int(time.time()))
+                      and MINIO.head(key) == 200)
+        if status == 403 and not public:
             # refused identity (provider/email/guest refusal): the uniform deny, for every key
             ans = {"allowed": False, "reason": DENIED_REASON,
                    "user": {"id": None, "name": None, "anonymous": False},
@@ -2120,13 +2268,14 @@ class GateHandler(BaseHTTPRequestHandler):
             # anonymous: only pub/ keys, only while anonymous pub access is enabled at all, and
             # never a key the anonymous edge refuses on its characters (pub_key_refused): the
             # plugin answer must not say "allowed" for a spelling /_gate/pub-auth would refuse
-            if not (ANONYMOUS_PUB_ENABLED and key.startswith(PUB_PREFIXES)
-                    and not pub_key_refused(key)):
+            if not public and not (ANONYMOUS_PUB_ENABLED and key.startswith(PUB_PREFIXES)
+                                   and not pub_key_refused(key)):
                 ans = {"allowed": False, "reason": "unauthenticated",
                        "user": {"id": None, "name": "anonymous", "anonymous": True},
                        "artifact": {"key": key, "expires": None, "ttl": None}}
                 LOG.info("plugin-authz anonymous key=%s allowed=False reason=unauthenticated", key)
                 return self._send(200, json.dumps(ans), "application/json")
+        if status in (401, 403):
             email, groups = "", []
         acl, err = read_acl(MINIO, key, now=int(time.time()))
         malformed = err == ACL_MALFORMED
@@ -2204,7 +2353,7 @@ class GateHandler(BaseHTTPRequestHandler):
             return self._send(401, self._page("Session expired",
                                               "<p>Go back and sign in again, then request access.</p>"))
         if status == 403:
-            return self._send(403, self._refused_page())
+            return self._send(403, self._refused_page(path))
         if status == 500:
             return self._send(500, self._page("Error", "<p>Identity backend error.</p>"))
         self._email, self._groups = email, groups
@@ -2214,7 +2363,7 @@ class GateHandler(BaseHTTPRequestHandler):
             # refused before ACL matching), so there is nothing to request there.
             LOG.warning("request-access refused user=%s provider=%s artifact=%s "
                         "reason=google-denied:group-artifact", email, provider, path)
-            return self._send(403, self._refused_page())
+            return self._send(403, self._refused_page(path))
         if not check_csrf(form.get("csrf", ""), _KEY, email, path, int(time.time())):
             LOG.warning("csrf rejected user=%s provider=%s artifact=%s", email, provider, path)
             return self._send(403, self._page("Bad request",
@@ -2315,11 +2464,11 @@ class GateHandler(BaseHTTPRequestHandler):
             return self._send(410, self._page("Request not found", "<p>Nothing to do here.</p>"))
         email, _groups, status = self._authenticate()
         if status == 401:
-            loc = f"https://{PUBLIC_HOST}/oauth2-artifacts/sign_in?rd=" + \
-                urllib.parse.quote(f"https://{PUBLIC_HOST}/_gate/{action}?token={token}", safe="")
+            loc = proxy_url("sign_in", f"/_gate/{action}?token={token}")
             return self._send(302, b"", "text/plain", {"Location": loc})
         if status == 403:
-            return self._send(403, self._refused_page())
+            return self._send(403, self._refused_page(
+                f"/_gate/{action}?token={urllib.parse.quote(token)}"))
         if status == 500:
             return self._send(500, self._page("Error", "<p>Identity backend error.</p>"))
         self._email = email
@@ -2502,7 +2651,8 @@ class GateHandler(BaseHTTPRequestHandler):
         # explicit gate_mode is treated as PUBLIC: fail-closed for the decision endpoint.
         mode = getattr(self.server, "gate_mode", "public")
         # Request body (see POST_BODY_MAX): read only for a POST endpoint of this listener.
-        if method == "POST" and path in _POST_PATHS.get(mode, ()):
+        no_requests = not REQUEST_ACCESS and mode == "public" and path in _POST_PATHS["public"]
+        if method == "POST" and path in _POST_PATHS.get(mode, ()) and not no_requests:
             body = self._read_post_body(as_json=(path == "/_gate/plugin/authz"))
             if body is None:
                 return None
@@ -2540,6 +2690,8 @@ class GateHandler(BaseHTTPRequestHandler):
         if mode == "auth":
             # the decision listener serves nothing but its decision endpoints (+ healthz): no
             # public endpoints
+            return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
+        if no_requests:
             return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
         if path == "/_gate/request" and method == "POST":
             return self._handle_request_access()
@@ -2611,6 +2763,7 @@ def acl_fields_malformed(acl):
     owner, users, groups = acl.get("owner"), acl.get("users"), acl.get("groups")
     expires = acl.get("expires")
     return bool((owner and not isinstance(owner, str))
+                or ("public" in acl and not isinstance(acl["public"], bool))
                 or (users and not isinstance(users, list))
                 or (groups and not isinstance(groups, list))
                 or (expires and _parse_expires(expires) is None))
@@ -2838,7 +2991,7 @@ def grant_access(minio, artifact_path, requester, now=None, provider="microsoft"
 
 
 # --------------------------------------------------------------------------------------------
-MINIO = MinioClient(MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, BUCKET)
+MINIO = MinioClient(MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, BUCKET, region=S3_REGION)
 STATE = MinioStateStore(MINIO)
 RATE_LIMITER = RateLimiter(STATE)
 REQUESTER_LIMITER = RateLimiter(STATE, REQUESTER_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, per_requester=True)
@@ -2866,6 +3019,9 @@ def main():
              RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUESTER_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW,
              OWNER_PENDING_MAX, TOKEN_TTL, bool(SLACK_BOT_TOKEN),
              ANONYMOUS_PUB_ENABLED, PLUGIN_PREFIX)
+    LOG.info("s3_region=%s upstream_signing=%s google_any_account=%s admins=%d short_urls=%s "
+             "request_access=%s", S3_REGION, UPSTREAM_SIGNING, GOOGLE_ANY_ACCOUNT, len(ADMINS),
+             SHORT_URLS, REQUEST_ACCESS)
     # Two listeners (see module docstring): the decision endpoint lives ONLY on the auth one.
     public_server, auth_server = _build_servers()
     if DEFAULT_VIEW_HEALTH is not None:

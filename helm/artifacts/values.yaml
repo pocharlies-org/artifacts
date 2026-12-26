@@ -13,16 +13,28 @@ cookieCsrfExpire: 1h        # login -> callback window (CSRF cookie)
 oidcPrompt: select_account  # show the account picker; avoids silent 403 on shared browsers
 
 # Domains allowed to obtain a Google identity through the Dex Google connector. [] (default)
-# disables the Google connector and every Google identity. Each entry is a lowercase exact
+# disables the Google connector and every Google identity unless googleAnyAccount is true. Each entry is a lowercase exact
 # domain (^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$), no wildcard,
 # duplicates removed; the same list feeds Dex hostedDomains, the oauth2-proxy --email-domain
 # union and the gate's GATE_GOOGLE_DOMAINS.
 googleDomains: []
+# true: any verified Google account may sign in (--email-domain=*, a Google connector without
+# hostedDomains, and the account chooser: promptType select_account plus offline_access). What
+# an account reads is each artifact's list. Leave googleDomains empty with it.
+googleAnyAccount: false
+
+# Pod placement and pull credentials of every workload of the chart (empty: not rendered).
+nodeSelector: {}
+imagePullSecrets: []   # e.g. [{name: my-registry}]
+
+routes:
+  # false: the chart renders no IngressRoute (you route to the Services yourself)
+  enabled: true
 
 oauth2Proxy:
   # Who may sign in at all (oauth2-proxy --email-domain): the deduplicated union of this list
   # and googleDomains. At least one domain must come from the two lists (the chart refuses an
-  # empty union, and --email-domain=* is never rendered). One --email-domain per entry
+  # empty union; --email-domain=* is rendered only with googleAnyAccount). One --email-domain per entry
   # (oauth2-proxy also reads `.example.com` and `*.example.com` as "any subdomain"); `*` is
   # refused. Example: [example.com, example.org].
   emailDomains: [example.com]
@@ -45,7 +57,7 @@ oauth2Proxy:
 
 # ---- Dex login broker ------------------------------------------------------------------
 # oauth2-proxy signs visitors in through Dex, which brokers the Microsoft connector and,
-# when googleDomains is non-empty, one Google connector. Every value below is an EXAMPLE
+# when googleDomains is non-empty or googleAnyAccount is true, one Google connector. Every value below is an EXAMPLE
 # placeholder: replace the image digest, connector ids/client ids, tenant, static client id
 # and secret store/item names with your own. No secret value belongs here: the three
 # secrets come from the ExternalSecret dex-secrets (read from your secret store), and the
@@ -67,8 +79,12 @@ dex:
     microsoftClientSecretItem: dex-microsoft-client-secret
     googleClientSecretItem: dex-google-client-secret
     staticClientSecretItem: dex-oauth2-proxy-client-secret
+    # Optional field inside each item (remoteRef.property), for stores whose items hold several:
+    #   microsoftClientSecretProperty, googleClientSecretProperty, staticClientSecretProperty
   connectors:
     microsoft:
+      # false: no Microsoft connector (then googleDomains or googleAnyAccount is required)
+      enabled: true
       # Connector id ^[a-z0-9][a-z0-9-]{0,31}$; the gate maps it through
       # GATE_DEX_CONNECTOR_MICROSOFT. Distinct from the Google connector id.
       id: microsoft
@@ -189,6 +205,20 @@ gate:
   resources:
     requests: {cpu: 25m, memory: 64Mi}
     limits: {cpu: 200m, memory: 128Mi}
+  # An S3 store outside the chart: http(s)://<host>[:port], path style. Empty: the MinIO
+  # Service of the `minio` section.
+  s3Endpoint: ""
+  s3Region: ""          # SigV4 region (GATE_S3_REGION); empty: us-east-1
+  # false: allowed reads are answered without signature headers, for an upstream that needs
+  # none; readS3SecretName is then not used. The gate's refusals stay.
+  upstreamSigning: true
+  # Google accounts (emails) that read every u/ artifact until it expires (GATE_ADMINS)
+  admins: []
+  # true: a visitor without a session gets a 302 to sign_in that comes back to /<name>
+  # (u/<name>/index.html) or /<name>/<file>; only for a host whose route rewrites those paths
+  shortUrls: false
+  # false: no access requests (/_gate/request|approve|deny are 404, no button)
+  requestAccess: true
   s3SecretName: artifact-gate-s3        # keys access-key, secret-key (least-privilege gate user:
                                         # ACL + _gate/ state work)
   # Dedicated read-signing user, keys access-key/secret-key. Signs ONLY the forwarded artifact

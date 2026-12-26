@@ -1,6 +1,6 @@
 {{- /* The login proxy for the artifacts host: oauth2-proxy signs visitors in through the Dex
        broker rendered by dex.yaml (issuer https://<artifactsHost>/dex), which brokers the
-       Microsoft and (when googleDomains is non-empty) Google connectors. Service ids are
+       Microsoft (unless disabled) and Google (when enabled) connectors. Service ids are
        enforced per provider by artifact-gate (gate/gate.py) from each artifact's .acl.json;
        who may sign in at all is the --email-domain union below. Own prefix, redirect URL and
        cookie so its callback never lands on another proxy (and vice versa).
@@ -8,7 +8,7 @@
        Values (oauth2Proxy.*):
          emailDomains     one --email-domain per entry; unioned (deduplicated) with the
                           top-level googleDomains list; `*` is refused and an empty union is
-                          refused (--email-domain=* is never rendered)
+                          refused; --email-domain=* is rendered only with googleAnyAccount
          trustedProxyIPs  one --trusted-proxy-ip per entry (oauth2-proxy v7.15.5 or newer
                           recommended)
          extraArgs        appended after the chart's flags; only --allowed-group=<id> (non-empty)
@@ -38,8 +38,13 @@
 {{- fail (printf "googleDomains must be a list of domains, got %v" $googleDomains) }}
 {{- end }}
 {{- $domains := concat $opDomains $googleDomains | uniq }}
+{{- $googleAny := eq (include "artifacts.flag" (list "googleAnyAccount" .Values.googleAnyAccount)) "true" }}
+{{- if $googleAny }}
+{{- /* any Google account may sign in: what it reads is each artifact's list (the gate) */}}
+{{- $domains = list "*" }}
+{{- end }}
 {{- if not $domains }}
-{{- fail "oauth2Proxy.emailDomains and googleDomains are both empty: at least one sign-in domain is required (--email-domain=* is never rendered)" }}
+{{- fail "oauth2Proxy.emailDomains and googleDomains are both empty: at least one sign-in domain is required" }}
 {{- end }}
 {{- range $ip := $proxies }}
 {{- if not (regexMatch "^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$" (toString $ip)) }}
@@ -85,6 +90,7 @@ spec:
         app.kubernetes.io/part-of: artifacts
     spec:
       automountServiceAccountToken: false   # oauth2-proxy never talks to the Kubernetes API
+      {{- with include "artifacts.podPlacement" . }}{{ . | nindent 6 }}{{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -98,7 +104,7 @@ spec:
             # reaches the internal-only dex-internal-routes (never public)
             - --oidc-issuer-url=https://{{ .Values.artifactsHost }}/dex
             # oauth2Proxy.emailDomains + googleDomains (deduplicated): only accounts of these
-            # domains get a session (never `*`)
+            # domains get a session; `*` with googleAnyAccount
             {{- range $d := $domains }}
             - --email-domain={{ $d }}
             {{- end }}
@@ -108,7 +114,7 @@ spec:
             - --oidc-groups-claim=groups
             # no --allowed-group by default (oauth2Proxy.extraArgs can add one): IdP membership is the
             # gate's "signed in" test; the artifact ACL decides access
-            - --scope=openid email profile groups federated:id
+            - --scope=openid email profile groups federated:id{{ if $googleAny }} offline_access{{ end }}
             - --code-challenge-method=S256
             - --proxy-prefix=/oauth2-{{ $slug }}
             - --redirect-url=https://{{ .Values.artifactsHost }}/oauth2-{{ $slug }}/callback

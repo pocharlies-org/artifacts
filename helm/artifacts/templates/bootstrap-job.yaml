@@ -23,6 +23,7 @@
 {{- if .Values.bootstrap.enabled }}
 {{- $m := .Values.minio }}
 {{- $b := include "artifacts.bucket" . }}
+{{- $signing := eq (include "artifacts.flag" (list "gate.upstreamSigning" .Values.gate.upstreamSigning)) "true" }}
 {{- $pluginNames := list }}
 {{- range $p := .Values.plugins }}
 {{- $n := required "each plugin needs a name" $p.name | toString }}
@@ -51,6 +52,7 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      {{- with include "artifacts.podPlacement" . }}{{ . | nindent 6 }}{{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001
@@ -185,7 +187,9 @@ spec:
           volumeMounts:
             - {name: admin, mountPath: /secrets/admin, readOnly: true}
             - {name: gate, mountPath: /secrets/gate, readOnly: true}
+            {{- if $signing }}
             - {name: gate-read, mountPath: /secrets/gate-read, readOnly: true}
+            {{- end }}
             {{- if .Values.bootstrap.publisherSecretName }}
             - {name: publisher, mountPath: /secrets/publisher, readOnly: true}
             {{- end }}
@@ -198,8 +202,10 @@ spec:
           secret: {secretName: {{ .Values.bootstrap.adminSecretName }}, defaultMode: 0400}
         - name: gate
           secret: {secretName: {{ .Values.gate.s3SecretName }}, defaultMode: 0400}
+        {{- if $signing }}
         - name: gate-read
           secret: {secretName: {{ required "gate.readS3SecretName is required (read-signing S3 user)" .Values.gate.readS3SecretName }}, defaultMode: 0400}
+        {{- end }}
         {{- if .Values.bootstrap.publisherSecretName }}
         - name: publisher
           secret: {secretName: {{ .Values.bootstrap.publisherSecretName }}, defaultMode: 0400, optional: true}

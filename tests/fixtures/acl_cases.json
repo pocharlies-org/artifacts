@@ -1,0 +1,23 @@
+[
+  {"name": "admin, not listed", "session": "admin@example.org", "acl": {"owner": "someone@example.com", "users": []}, "expect": "allow"},
+  {"name": "admin, object without ACL", "session": "admin@example.org", "acl": null, "expect": "allow"},
+  {"name": "listed guest", "session": "guest@example.net", "acl": {"users": ["google:guest@example.net"]}, "expect": "allow"},
+  {"name": "account outside the list", "session": "other@example.net", "acl": {"users": ["google:guest@example.net"]}, "expect": "deny"},
+  {"name": "public, no session", "session": null, "acl": {"public": true}, "expect": "allow"},
+  {"name": "public, account outside the list", "session": "other@example.net", "acl": {"public": true, "users": []}, "expect": "allow"},
+  {"name": "public false, no session", "session": null, "acl": {"public": false}, "expect": "unauth_401"},
+  {"name": "public is text, no session", "session": null, "acl": {"public": "true"}, "expect": "unauth_401"},
+  {"name": "public is text, admin", "session": "admin@example.org", "acl": {"public": "true"}, "expect": "deny"},
+  {"name": "public is null, listed guest", "session": "guest@example.net", "acl": {"public": null, "users": ["google:guest@example.net"]}, "expect": "deny"},
+  {"name": "unreadable ACL, no session", "session": null, "acl": "{not json", "expect": "unauth_401"},
+  {"name": "unreadable ACL, listed guest", "session": "guest@example.net", "acl": "{not json", "expect": "deny"},
+  {"name": "expired public, no session", "session": null, "acl": {"public": true, "expires": "2020-01-01"}, "expect": "unauth_401"},
+  {"name": "expired, listed guest", "session": "guest@example.net", "acl": {"users": ["google:guest@example.net"], "expires": "2020-01-01"}, "expect": "deny"},
+  {"name": "expired, admin", "session": "admin@example.org", "acl": {"users": [], "expires": "2020-01-01"}, "expect": "deny"},
+  {"name": "public, object missing, no session", "session": null, "exists": false, "acl": {"public": true}, "expect": "unauth_401"},
+  {"name": "admin, missing object", "session": "admin@example.org", "exists": false, "acl": null, "expect": "bad_path"},
+  {"name": "guest, missing object", "session": "guest@example.net", "exists": false, "acl": null, "expect": "deny"},
+  {"name": "public outside u/, no session", "session": null, "key": "g/team/run/index.html", "acl": {"public": true}, "expect": "unauth_401"},
+  {"name": "admin outside u/", "session": "admin@example.org", "key": "g/team/run/index.html", "acl": {"users": []}, "expect": "deny"},
+  {"name": "no Microsoft connector", "session": "upn@example.com", "connector": "microsoft", "acl": {"owner": "upn@example.com"}, "expect": "refused"}
+]

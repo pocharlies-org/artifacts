@@ -17,7 +17,7 @@ runs), the Dex login broker (digest-pinned image, issuer/redirect derivation, th
 connector config shapes and guards, pod hardening, the single-config ExternalSecret
 dex-secrets with mergePolicy Replace and directory mount, internal-only dex-internal-routes,
 the browser route allow-list on artifacts-routes, gate per-provider domain/connector env,
---email-domain union with never `*`, cookie/session flags unchanged, oidcIssuer removed and
+--email-domain union (`*` only with googleAnyAccount), cookie/session flags unchanged, oidcIssuer removed and
 refused), the names written into Traefik rules: artifactsHost, artifactsExtraHosts and
 plugins[].pathPrefix (a safe charset only, so a backtick can never rewrite a rule),
 minio.bucket (an S3 bucket name only, for the same reason), the gate's request-access
@@ -769,6 +769,49 @@ refusals = [
 for values, needle in refusals:
     rc, _, err = render(values)
     check(rc != 0 and needle in err, "refused: %s" % json.dumps(values))
-check(csp_renders > 0, "artifacts-csp sandbox tokens are exactly allow-scripts and allow-downloads "
+# ---- external S3, Google only, own routes (tests/fixtures/values_external.yaml) ---------
+p = subprocess.run([HELM, "template", "t", CHART, "-f", VALUES, "-f",
+                    os.path.join(HERE, "fixtures", "values_external.yaml")],
+                   capture_output=True, text=True)
+check(p.returncode == 0, "external: renders (%s)" % p.stderr.strip())
+external = p.stdout
+docs = documents(external)
+check(not [k for k in docs if k[0] in ("Job", "IngressRoute")], "external: no Job, no IngressRoute")
+check("type: microsoft" not in external and "microsoft_client_secret" not in external,
+      "external: no Microsoft connector")
+args = proxy_args(external)
+check([a for a in args if a.startswith("--email-domain")] == ["--email-domain=*"],
+      "external: --email-domain=* and nothing else")
+check("--scope=openid email profile groups federated:id offline_access" in args
+      and external.count("promptType: select_account") == 1 and "hostedDomains" not in external,
+      "external: Google account chooser (promptType and offline_access), any domain")
+gate_doc = docs[("Deployment", "artifact-gate")]
+env = gate_env(gate_doc)
+check("GATE_READ_ACCESS_KEY" not in gate_doc, "external: no read-signing user")
+check((env.get("MINIO_ENDPOINT"), env.get("GATE_S3_REGION"), env.get("GATE_ADMINS"),
+       env.get("GATE_UPSTREAM_SIGNING"), env.get("GATE_GOOGLE_ANY_ACCOUNT"),
+       env.get("GATE_SHORT_URLS"), env.get("GATE_REQUEST_ACCESS"),
+       env.get("GATE_DEX_CONNECTOR_MICROSOFT"), env.get("GATE_DEX_CONNECTOR_GOOGLE"))
+      == ("https://s3.example.net", "eu-example-1", "admin@example.org", "false", "true", "true",
+          "false", "", "google"), "external: gate env")
+check(external.count("property: \"client_secret\"") == 2,
+      "external: Dex remoteRefs carry their property")
+check(all("kubernetes.io/arch: amd64" in docs[("Deployment", n)]
+          and "name: registry-example" in docs[("Deployment", n)]
+          for n in ("artifact-gate", "oauth2-proxy-artifacts", "dex")),
+      "external: nodeSelector and imagePullSecrets on every Deployment")
+check(not any(s in ok_render() for s in (
+    "offline_access", "nodeSelector", "imagePullSecrets", "property:", "GATE_S3_REGION",
+    "GATE_ADMINS", "GATE_SHORT_URLS", "GATE_REQUEST_ACCESS", "GATE_UPSTREAM_SIGNING",
+    "GATE_GOOGLE_ANY_ACCOUNT")), "default: none of them is rendered")
+for bad, needle in (
+        ({"googleAnyAccount": True, "googleDomains": ["example.org"]}, "googleDomains empty"),
+        ({"dex": {"connectors": {"microsoft": {"enabled": False}}}}, "no login connector"),
+        ({"gate": {"s3Endpoint": "https://s3.example.net/path"}}, "gate.s3Endpoint"),
+        ({"gate": {"upstreamSigning": "no"}}, "gate.upstreamSigning")):
+    rc, _out, err = render(bad)
+    check(rc != 0 and needle in err, "refused: %s" % json.dumps(bad))
+
+check(csp_renders > 0,"artifacts-csp sandbox tokens are exactly allow-scripts and allow-downloads "
                        "in all %d successful renders" % csp_renders)
 print("chart values: all checks passed")

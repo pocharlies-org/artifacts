@@ -1234,6 +1234,90 @@ class E2ETest(unittest.TestCase):
             self.assertEqual([k for k in OBJECTS if k.startswith("_gate/req/")], [])
         self.assertEqual(sent, [])
 
+    # -- public artifacts, short addresses, no access requests, switching account -------------
+    def test_public_artifact_without_a_session_matches_the_plugin_answer(self):
+        with OBJECTS_LOCK:
+            OBJECTS["u/open/index.html"] = b"x"
+            OBJECTS["u/open/.acl.json"] = json.dumps({"public": True}).encode()
+        for name, status in (("secret/report.html", 401), ("nothing/index.html", 401),
+                             ("open/index.html", 200)):
+            self.assertEqual(self.auth("/artifacts/u/" + name, None)[0], status, name)
+            st, ans = self.plugin_authz("/artifacts/u/" + name)
+            self.assertEqual((st, ans["allowed"]), (200, status == 200), name)
+        # a signed-in visitor who is not listed gets the same answer on both
+        self.assertEqual(self.auth("/artifacts/u/open/index.html", "alice")[0], 200)
+        self.assertTrue(self.plugin_authz("/artifacts/u/open/index.html", sid="alice")[1]["allowed"])
+        with mock.patch.object(self.gate, "ADMINS", frozenset({"google:alice@example.org"})):
+            self._google_users()
+            USERS["g_admin"] = ("alice@example.org", "", True, "google")
+            st, ans = self.plugin_authz("/artifacts/u/secret/report.html", sid="g_admin")
+            self.assertEqual((st, ans["allowed"], ans["reason"]), (200, True, "admin"))
+            self.assertEqual(self.auth("/artifacts/u/secret/report.html", "g_admin")[0], 200)
+            self.assertEqual(self.auth("/artifacts/u/nothing/index.html", "g_admin")[0], 404)
+
+    def test_no_access_requests(self):
+        with mock.patch.object(self.gate, "REQUEST_ACCESS", False):
+            for path, method in (("/_gate/request", "POST"), ("/_gate/approve", "GET"),
+                                 ("/_gate/approve", "POST"), ("/_gate/deny", "GET"),
+                                 ("/_gate/deny", "POST")):
+                st, _, _ = http(self.base + path, method=method,
+                                data="a=b" if method == "POST" else None)
+                self.assertEqual(st, 404, (method, path))
+            USERS["hank"] = ("hank@example.com", "aaaa")
+            st, body, _ = self.auth("/artifacts/u/secret/report.html", "hank")
+            self.assertEqual(st, 403)
+            self.assertNotIn("<button", body)
+            self.assertIn("whoever sent you the link", body)
+
+    def test_short_urls_send_a_visitor_without_session_to_sign_in(self):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a):
+                return None
+        req = urllib.request.Request(self.auth_base + "/_gate/auth", headers={
+            "X-Forwarded-Method": "GET", "X-Forwarded-Uri": "/artifacts/u/x/index.html"})
+        self.assertEqual(self.auth("/artifacts/u/x/index.html", None)[0], 401)
+        with mock.patch.object(self.gate, "SHORT_URLS", True):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.build_opener(NoRedirect).open(req, timeout=10)
+        self.assertEqual(e.exception.code, 302)
+        self.assertEqual(e.exception.headers["Location"],
+                         "https://artifacts.test.invalid/oauth2-artifacts/sign_in?rd="
+                         "https%3A%2F%2Fartifacts.test.invalid%2Fx")
+
+    def test_denied_page_names_the_account_and_offers_another(self):
+        USERS["hank"] = ("hank@example.com", "aaaa")
+        USERS["outsider"] = ("out@example.net", "")       # refused: domain not allowed
+        with mock.patch.object(self.gate, "SHORT_URLS", True):
+            pages = {}
+            for name in ("secret", "nothing"):
+                st, body, _ = self.auth(f"/artifacts/u/{name}/index.html", "hank")
+                self.assertEqual(st, 403)
+                self.assertIn("You are signed in as <b>hank@example.com</b>", body)
+                self.assertIn(f"sign_out?rd=https%3A%2F%2Fartifacts.test.invalid%2F{name}\">"
+                              "Use another account", body)
+                self.assertIn("<html lang=en>", body)
+                self.assertIn("name=viewport", body)
+                pages[name] = re.sub(r'value="[^"]*"', "", body).replace(name, "N")
+            self.assertEqual(pages["secret"], pages["nothing"])
+        st, body, _ = self.auth("/artifacts/u/secret/report.html", "outsider")
+        self.assertEqual(st, 403)
+        self.assertIn("Access refused", body)
+        self.assertIn("<b>out@example.net</b>", body)
+        self.assertIn("Use another account", body)
+
+    def test_unsigned_reads(self):
+        with mock.patch.object(self.gate, "UPSTREAM_SIGNING", False):
+            st, _, hdrs = self.auth("/artifacts/u/secret/report.html", "owner")
+            self.assertEqual(st, 200)
+            self.assertNotIn("X-Amz-Date", hdrs)
+            self.assertNotIn("Authorization", hdrs)
+            self.assertEqual(self.auth("/artifacts/u/secret/report.html?acl", "owner")[0], 404)
+            self.assertEqual(self.auth("/artifacts/u/secret/.acl.json", "owner")[0], 404)
+            st, _, _ = http(self.auth_base + "/_gate/auth", headers={
+                "X-Forwarded-Method": "GET", "x-amz-acl": "x",
+                "X-Forwarded-Uri": "/artifacts/u/secret/report.html"}, cookie="sid=owner")
+            self.assertEqual(st, 400)
+
     def test_pub_takes_no_access_request(self):
         # pub/ is anonymous-readable by design: a signed-in visitor denied a pub/ key (missing,
         # or a stray ACL that does not list them) gets the same page with no request form; the
@@ -1253,7 +1337,8 @@ class E2ETest(unittest.TestCase):
             self.assertIn("cannot be requested", body, uri)
             self.assertNotIn("Request access", body, uri)
             self.assertNotIn("name=csrf", body, uri)
-            pages.append(body.replace(uri, "<uri>"))
+            # the page names the address twice: as text and, encoded, in the sign_out link
+            pages.append(body.replace(uri, "<uri>").replace(urllib.parse.quote(uri, safe=""), "<uri>"))
         self.assertEqual(pages[0], pages[1])                 # missing and closed: one page
         for path in ("/artifacts/pub/closed/index.html", "/artifacts/pub/free/index.html"):
             csrf = self.gate.make_csrf("hank@example.com", path, self.gate._KEY, int(time.time()))
@@ -2968,6 +3053,7 @@ class E2ETest(unittest.TestCase):
     # -- provider-qualified identity: Google access and write paths -----------------------
     @staticmethod
     def _normalize_deny(body):
+        body = re.sub(r"signed in as <b>[^<]*</b>", "signed in as <b></b>", body)
         return re.sub(r'name=csrf value="[^"]*"', 'name=csrf value=""', body)
 
     def _google_objects(self):

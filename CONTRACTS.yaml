@@ -19,4 +19,5 @@ contracts:
     status: active
     note: |-
       owner, users, groups, expires; optional boolean public (absent means private, any other
-      type closes the artifact).
+      type closes the artifact). public true opens a u/ artifact to anyone, without a session,
+      until expires.

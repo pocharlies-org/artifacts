@@ -84,7 +84,10 @@ Always JSON. `200` with a decision, or an error status (§ table below).
 - `reason` — informational; only `allowed` is the decision. The exact strings:
   - allowed: `owner`, `user` (listed in `users`), `group` (member of a listed group),
     `pub: no ACL (anonymous read by design)` (a signed-in visitor on a `pub/` key without
-    ACL), `pub: anonymous (anonymous-pub enabled)` (an anonymous one);
+    ACL), `pub: anonymous (anonymous-pub enabled)` (an anonymous one), `public` (a `u/`
+    artifact whose ACL says `"public": true`, not expired and existing: every visitor, with or
+    without a session, as forwardAuth answers), `admin` (a Google account in `GATE_ADMINS` on a
+    `u/` key);
   - not allowed: `denied` (every deny `decide()` makes: not on the ACL, no ACL outside
     `pub/`, a key with no artifact root, a malformed ACL, an empty groups claim; and a
     refused identity, see below; the detail is written to the gate's log only), `expired` and
@@ -105,10 +108,10 @@ Always JSON. `200` with a decision, or an error status (§ table below).
 - **Refused identities**: a session whose identity contains `#EXT#` (a directory guest's
   UPN), or whose trusted proxy answer lacks a valid provider/verified-email pair (closed
   connector map, matching token email, verified email, valid ASCII address grammar and an
-  allowed per-provider domain), gets `allowed: false`, `reason: "denied"`, `user.id` and
+  allowed per-provider domain, or any domain for Google with `GATE_GOOGLE_ANY_ACCOUNT`), gets `allowed: false`, `reason: "denied"`, `user.id` and
   `user.name` null, for every key; the gate's other endpoints refuse it with `403` too.
   Authorization rules are unchanged by the provider-qualified identity: a Google session
-  matches only an exact `google:<email>` entry in `users` and is denied on `owner`,
+  matches only an exact `google:<email>` entry in `users` (`GATE_ADMINS` aside) and is denied on `owner`,
   `groups`, `pub/` and `g/<slug>/` artifacts.
 - **No existence leak**: `expired` and `object-missing` — and `artifact.expires`/`ttl` — are
   told only to a visitor who would otherwise be allowed (listed, owner, group member, or
@@ -133,7 +136,9 @@ Always JSON. `200` with a decision, or an error status (§ table below).
 
 ### Anonymous visitors
 
-With no session the answer is `allowed: true` **only** for keys under the pub prefixes
+With no session the answer is `allowed: true` for an existing object of a public `u/` artifact
+(`"public": true` in its ACL, not expired; reason `public`), and otherwise **only** for keys
+under the pub prefixes
 (default `pub/`) **and** only while `GATE_ANONYMOUS_PUB_ENABLED` (helm
 `artifactsGate.anonymousPubEnabled`) is true **and** only for a key the gate's anonymous read
 decision would also take: a key that, decoded once, contains `..`, `//`, `\`, `;`, `%`, `#`,
@@ -265,7 +270,7 @@ of these hold:
 1. the read was **allowed**: the visitor may read the artifact and it exists. The redirect is
    decided after the ACL, never instead of it;
 2. the visitor has a valid session. An allowed read on the forwardAuth decision
-   (`/_gate/auth`) always has one. On the anonymous `pub/` decision (`/_gate/pub-auth`, when
+   (`/_gate/auth`) has one unless it was allowed as public, and a public read is served plain. On the anonymous `pub/` decision (`/_gate/pub-auth`, when
    `pub/` goes through the gate) the gate asks the login proxy, only once every other
    condition holds and for at most 2 s; without a session, with a refused one, or while the
    proxy fails or is slow, the page is served plain. The `pub/` redirect is best effort;

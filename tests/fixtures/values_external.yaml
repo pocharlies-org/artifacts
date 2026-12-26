@@ -1,0 +1,28 @@
+# A deployment against an S3 store outside the chart, with Google only and routes of its own.
+# Placeholders only (tests/check_chart_values.py renders it).
+googleAnyAccount: true
+oauth2Proxy:
+  emailDomains: []
+routes:
+  enabled: false
+bootstrap:
+  enabled: false
+nodeSelector:
+  kubernetes.io/arch: amd64
+imagePullSecrets:
+  - name: registry-example
+gate:
+  s3Endpoint: https://s3.example.net
+  s3Region: eu-example-1
+  upstreamSigning: false
+  readS3SecretName: ""
+  admins: [admin@example.org]
+  shortUrls: true
+  requestAccess: false
+dex:
+  connectors:
+    microsoft:
+      enabled: false
+  secrets:
+    staticClientSecretProperty: client_secret
+    googleClientSecretProperty: client_secret

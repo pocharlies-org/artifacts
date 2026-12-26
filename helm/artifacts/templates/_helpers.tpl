@@ -17,6 +17,27 @@ annotations:
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* A boolean value, checked: "true" or "false". Anything else is refused.
+         {{- $on := eq (include "artifacts.flag" (list "gate.shortUrls" .Values.gate.shortUrls)) "true" }} */ -}}
+{{- define "artifacts.flag" -}}
+{{- $v := index . 1 }}
+{{- if not (kindIs "bool" $v) }}
+{{- fail (printf "%s must be a boolean (true or false), got %v" (index . 0) $v) }}
+{{- end }}
+{{- $v }}
+{{- end }}
+{{- /* nodeSelector and imagePullSecrets of every pod of the chart; nothing when empty (the
+       default). Call with the root context at the indentation of the pod spec. */ -}}
+{{- define "artifacts.podPlacement" -}}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
 {{- /* Traefik host matcher of the artifacts host and its extra hosts:
          (Host(`<artifactsHost>`) || Host(`<artifactsExtraHosts[0]>`) || ...)
        Each name is written verbatim into a Traefik rule, so it must be a plain lowercase DNS
