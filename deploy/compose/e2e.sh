@@ -385,7 +385,7 @@ check "publisher probes left no object" 0 "$(mc_admin "mc find local/artifacts -
 mc_admin "mc alias rm e2e-pub >/dev/null" || true
 
 # ---- the gate's own S3 user writes an ACL only at an artifact root --------------------
-# bootstrap.sh's gate policy, probed with the gate's own client (MinioClient in /app/gate.py,
+# bootstrap.sh's gate policy, probed with the gate's own client (MinioClient in /app/s3client.py,
 # the same signing and request shape as an approval): u/<run>/.acl.json, g/<slug>/<run>/.acl.json
 # and _gate/ state are writable; an .acl.json below a root, without a root, a non-ACL object
 # are refused by the store (a policy `*` crosses `/`: the explicit Deny is what refuses depth).

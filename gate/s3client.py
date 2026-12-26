@@ -59,7 +59,7 @@ def _lower_headers(headers):
 
 
 class MinioClient:
-    """Tiny path-style S3 client: get/head/put of one object, signed with the gate's own user."""
+    """Tiny path-style S3 client: get/head/put of one object, signed with the given user's keys."""
 
     def __init__(self, endpoint, access_key, secret_key, bucket, region="us-east-1"):
         self.endpoint = endpoint.rstrip("/")
