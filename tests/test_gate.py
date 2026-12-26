@@ -39,9 +39,11 @@ os.environ.setdefault("GATE_AUTH_PORT", "0")
 import importlib.util  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "gate"))
 _spec = importlib.util.spec_from_file_location("artifact_gate", os.path.join(_ROOT, "gate", "gate.py"))
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)  # noqa: E402
+import s3client  # noqa: E402
 
 def load_gate_with_bucket(bucket):
     """Fresh gate module instance with GATE_BUCKET overridden (env is read at import)."""
@@ -943,8 +945,8 @@ class SigV4Test(unittest.TestCase):
             seen["url"] = req.full_url
             return Resp()
 
-        with mock.patch.object(gate, "sigv4_headers", spy), \
-                mock.patch.object(gate.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(s3client, "sigv4_headers", spy), \
+                mock.patch.object(s3client.urllib.request, "urlopen", fake_urlopen):
             tags = gate.MinioClient("http://minio:9000", "AK", "SK", "artifacts").get_tags("u/r/a.html")
         self.assertEqual(seen["qp"], [("tagging", "")])
         self.assertTrue(seen["url"].endswith("/artifacts/u/r/a.html?tagging"), seen["url"])

@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import tracemalloc
@@ -288,6 +289,7 @@ class E2ETest(unittest.TestCase):
             "GATE_DEX_CONNECTOR_MICROSOFT": "microsoft",
             "GATE_DEX_CONNECTOR_GOOGLE": "google",
         })
+        sys.path.insert(0, os.path.join(ROOT, "gate"))   # gate.py imports s3client (CI runs -I)
         spec = importlib.util.spec_from_file_location("gate_e2e", os.path.join(ROOT, "gate", "gate.py"))
         cls.gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.gate)

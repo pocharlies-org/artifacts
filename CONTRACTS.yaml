@@ -1,0 +1,22 @@
+version: 1
+registry_files: [CONTRACTS.yaml]
+contracts:
+  - id: artifacts.object-layout.v1
+    kind: file-schema
+    value: u/{name}/{path}
+    role: consumer
+    files: [gate/gate.py]
+    status: active
+    note: |-
+      One artifact per u/{name}/; index.html or a single file below it; external publishers
+      write it. Reserved names: admin, dex, artifacts, oauth2-artifacts.
+  - id: artifacts.acl.v1
+    kind: file-schema
+    value: u/{name}/.acl.json
+    anchor: .acl.json
+    role: provider
+    files: [gate/gate.py, mcp/artifacts_lib.py]
+    status: active
+    note: |-
+      owner, users, groups, expires; optional boolean public (absent means private, any other
+      type closes the artifact).

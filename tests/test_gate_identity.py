@@ -21,6 +21,7 @@ from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _PATH = os.path.join(_ROOT, "gate", "gate.py")
+sys.path.insert(0, os.path.join(_ROOT, "gate"))
 NOW = 1_800_000_000
 KEY = b"k" * 32
 
@@ -212,6 +213,7 @@ class StartupConfigTest(unittest.TestCase):
     def test_malformed_env_exits_nonzero_at_startup(self):
         code = (
             "import importlib.util;"
+            f"import sys;sys.path.insert(0,{os.path.dirname(_PATH)!r});"
             f"spec=importlib.util.spec_from_file_location('g',{_PATH!r});"
             "m=importlib.util.module_from_spec(spec);"
             "spec.loader.exec_module(m)"

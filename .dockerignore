@@ -1,6 +1,7 @@
 # Build context of gate/Dockerfile and dex/Dockerfile (built from the repository root): an
-# allow-list. Only the gate file and the Dex dependency patch go in; tests/, deploy/ (dev
+# allow-list. Only the gate files and the Dex dependency patch go in; tests/, deploy/ (dev
 # secrets), helm/, cli/, mcp/ and .git never do.
 *
 !gate/gate.py
+!gate/s3client.py
 !dex/dependencies.patch

@@ -1,8 +1,8 @@
-# artifact-gate image: the single stdlib-only file gate/gate.py on a digest-pinned Python base.
+# artifact-gate image: the stdlib-only gate/gate.py and gate/s3client.py on a digest-pinned Python base.
 # No pip install, no added package, no tests. Same code, same command and same path
 # (/app/gate.py) as the ConfigMap mode of the Helm chart, so both modes run identical code.
 #
-# Build from the repository root (the root .dockerignore lets only gate/gate.py into the context):
+# Build from the repository root (the root .dockerignore lets only those two gate files into the context):
 #   docker build -f gate/Dockerfile --build-arg REVISION="$(git rev-parse HEAD)" -t artifacts-gate:dev .
 # Run as the numeric non-root user below with a read-only root filesystem (the gate writes no file):
 #   docker run --read-only --user 1000:1000 --cap-drop ALL -e ... artifacts-gate:dev
@@ -32,7 +32,7 @@ RUN apt-get update \
 # Root-owned and read-only for everyone: the runtime user can read the code, never change it.
 # WORKDIR creates /app as 0755 first: COPY --chmod would otherwise create it 0444 (not traversable).
 WORKDIR /app
-COPY --chown=0:0 --chmod=0444 gate/gate.py /app/gate.py
+COPY --chown=0:0 --chmod=0444 gate/gate.py gate/s3client.py /app/
 
 # Numeric uid/gid (Kubernetes runAsNonRoot can verify it); the chart runs the pod as 1000:1000.
 USER 1000:1000

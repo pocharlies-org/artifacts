@@ -273,7 +273,7 @@ Prerequisites and what the chart does:
 - The gate code ships in one of two ways (`gate.bakedImage`):
   - **ConfigMap** (default): a stock Python image plus the code mounted from a ConfigMap
     you create from this repo (`kubectl -n sso create configmap artifact-gate-code
-    --from-file=gate/gate.py --dry-run=client -o yaml | kubectl apply -f -`), same cadence
+    --from-file=gate/gate.py --from-file=gate/s3client.py --dry-run=client -o yaml | kubectl apply -f -`), same cadence
     as the chart.
   - **Gate image** (`--set gate.bakedImage=true --set gate.bakedImageDigest=sha256:…`): the
     code is inside the image, referenced by digest; no ConfigMap. See [Gate image](#gate-image).
@@ -312,7 +312,7 @@ Prerequisites and what the chart does:
 
 ## Gate image
 
-`gate/Dockerfile` puts `gate/gate.py` on a digest-pinned `python:3.12-slim` and nothing else:
+`gate/Dockerfile` puts `gate/gate.py` and `gate/s3client.py` on a digest-pinned `python:3.12-slim` and nothing else:
 stdlib only (no pip install, no added package, no tests; pending Debian updates are applied at
 build time, so re-running the publish job at the same commit picks up new base fixes), code at
 `/app/gate.py` (the same path and command as
@@ -368,14 +368,14 @@ curl -s http://127.0.0.1:8080/_gate/healthz        # ok
 ```
 
 **Build and check it yourself** (from the repository root; the root `.dockerignore` lets only
-`gate/gate.py` into the build context):
+`gate/gate.py` and `gate/s3client.py` into the build context):
 
 ```bash
 docker build -f gate/Dockerfile --build-arg REVISION="$(git rev-parse HEAD)" -t artifacts-gate:dev .
 tests/gate_image_smoke.sh artifacts-gate:dev "$(git rev-parse HEAD)"
 ```
 
-The compose stack keeps the stock Python image with `gate/gate.py` mounted, so edits to the
+The compose stack keeps the stock Python image with `gate/gate.py` and `gate/s3client.py` mounted, so edits to the
 gate show up without a rebuild.
 
 ## Dex image
@@ -409,7 +409,7 @@ gh attestation verify "oci://ghcr.io/pocharlies-org/artifacts-dex@$digest" \
 ```
 
 **Build and check it yourself** (from the repository root; the root `.dockerignore` lets only
-`gate/gate.py` and `dex/dependencies.patch` into the build context):
+`gate/gate.py`, `gate/s3client.py` and `dex/dependencies.patch` into the build context):
 
 ```bash
 docker build --platform linux/amd64 --provenance=false --sbom=false \
@@ -648,7 +648,8 @@ cd deploy/compose && docker compose up -d && docker compose up bootstrap && ./e2
 ## Layout
 
 ```
-gate/gate.py          the gate (single stdlib-only file, two listeners)
+gate/gate.py          the gate (stdlib only, two listeners)
+gate/s3client.py      SigV4 signing and the S3 client
 gate/Dockerfile       the gate image (digest-pinned base, non-root, read-only root filesystem)
 dex/Dockerfile        the Dex image (pinned source, Go builder and distroless base, dependency patch)
 dex/README.md         Dex image rebuild and dependency bump procedure

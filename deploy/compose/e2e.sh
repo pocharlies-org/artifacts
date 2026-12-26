@@ -385,7 +385,7 @@ check "publisher probes left no object" 0 "$(mc_admin "mc find local/artifacts -
 mc_admin "mc alias rm e2e-pub >/dev/null" || true
 
 # ---- the gate's own S3 user writes an ACL only at an artifact root --------------------
-# bootstrap.sh's gate policy, probed with the gate's own client (MinioClient in /app/gate.py,
+# bootstrap.sh's gate policy, probed with the gate's own client (MinioClient in /app/s3client.py,
 # the same signing and request shape as an approval): u/<run>/.acl.json, g/<slug>/<run>/.acl.json
 # and _gate/ state are writable; an .acl.json below a root, without a root, a non-ACL object
 # are refused by the store (a policy `*` crosses `/`: the explicit Deny is what refuses depth).
@@ -396,7 +396,8 @@ mc_admin "mc alias rm e2e-pub >/dev/null" || true
 # twice: it gives up and the other writer's ACL stays as written.
 PROBE="e2e-policy-$(date +%s)"
 gate_put_out=$(docker compose exec -T -e P="$PROBE" gate python3 - <<'PY'
-import importlib.util, json, os
+import importlib.util, json, os, sys
+sys.path.insert(0, "/app")
 spec = importlib.util.spec_from_file_location("g", "/app/gate.py")
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
@@ -491,7 +492,8 @@ check "approval flow: request-access recorded" 200 "$(curl -s -o /dev/null -w '%
 rid=$(docker compose logs gate 2>/dev/null | grep -o "request-access id=[0-9a-f]* requester=test2@example.com provider=[a-z]* artifact=$GRANT_PATH" | tail -1 | sed 's/^request-access id=\([0-9a-f]*\) .*/\1/')
 check "approval flow: request id from the gate log" yes "$([[ -n "$rid" ]] && echo yes || echo no)"
 approve_token=$(docker compose exec -T -e RID="$rid" gate python3 - <<'PY'
-import importlib.util, os, time
+import importlib.util, os, sys, time
+sys.path.insert(0, "/app")
 spec = importlib.util.spec_from_file_location("g", "/app/gate.py")
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)

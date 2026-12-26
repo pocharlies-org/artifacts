@@ -4,7 +4,7 @@
 #   tests/gate_image_smoke.sh <image> [<expected 40-hex revision>]
 #
 # Checks: OCI labels (source; revision when given), numeric non-root user, no bytecode writes,
-# /app holds exactly gate.py and it is byte-identical to gate/gate.py; then starts the gate the
+# /app holds exactly gate.py and s3client.py, byte-identical to those in gate/; then starts the gate the
 # way the chart runs it (read-only root filesystem, uid 1000, no capabilities, no privilege
 # escalation) with placeholder settings and expects /_gate/healthz 200 on both listeners, the
 # decision endpoint 404 on the public listener, the process running as 1000:1000 and no file
@@ -29,11 +29,12 @@ docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$imag
   | grep -qx 'PYTHONDONTWRITEBYTECODE=1' || fail "PYTHONDONTWRITEBYTECODE=1 not set"
 echo "labels: source=$src revision=${rev:-<empty>}; user=$user; PYTHONDONTWRITEBYTECODE=1"
 
-want_sum="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$here/gate/gate.py")"
+sums='import hashlib,os,sys; print(*[n + ":" + hashlib.sha256(open(os.path.join(sys.argv[1], n), "rb").read()).hexdigest() for n in sorted(sys.argv[2:] or os.listdir(sys.argv[1]))])'
+want="$(python3 -c "$sums" "$here/gate" gate.py s3client.py)"
 got="$(docker run --rm --read-only --user 1000:1000 --cap-drop ALL --network none "$image" \
-  python3 -c 'import hashlib,os; print(sorted(os.listdir("/app")), hashlib.sha256(open("/app/gate.py","rb").read()).hexdigest())')"
-[ "$got" = "['gate.py'] $want_sum" ] || fail "/app is '$got', expected ['gate.py'] $want_sum"
-echo "/app: ['gate.py'], sha256 equal to gate/gate.py ($want_sum)"
+  python3 -c "$sums" /app)"
+[ "$got" = "$want" ] || fail "/app is '$got', expected '$want'"
+echo "/app equals gate/: $want"
 
 name="gate-smoke-$$"
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
