@@ -29,12 +29,13 @@ class PanelError(Exception):
 
 
 class Panel:
-    def __init__(self, s3, ensure_rule, lock, address, parse_expires, malformed, forget, clock):
+    def __init__(self, s3, ensure_rule, lock, address, parse_expires, malformed, forget, clock, short_path):
         """ensure_rule(days) adds the expiry rule; lock(acl_key) is the gate's ACL write lock;
-        address, parse_expires and malformed are the gate's rules for an email, an `expires`
-        and an unusable ACL; forget(acl_key) drops the gate's cached copy."""
+        address, parse_expires, malformed and short_path are the gate's rules for an email, an
+        `expires`, an unusable ACL and the short address of a key; forget(acl_key) drops the gate's cached copy."""
         self.s3, self.ensure_rule, self.lock, self.address = s3, ensure_rule, lock, address
         self.parse_expires, self.malformed, self.forget, self.clock = parse_expires, malformed, forget, clock
+        self.short_path = short_path
 
     # -- reading -----------------------------------------------------------------------
     def _read(self, name):
@@ -70,18 +71,23 @@ class Panel:
             parts = key.split("/", 2)
             if len(parts) < 3 or not parts[1] or not parts[2]:
                 continue
-            item = names.setdefault(parts[1], {"name": parts[1], "files": 0, "changed": "", "acl": False})
+            item = names.setdefault(parts[1], {"name": parts[1], "files": 0, "changed": "", "acl": False, "keys": []})
             if parts[2] == ACL:
                 item["changed"], item["acl"] = modified, True
             else:
                 item["files"] += 1
+                if not key.endswith("/" + ACL):
+                    item["keys"].append(key)
         out = []
         for name, item in names.items():
             acl, _, state = self._read(name) if item["acl"] else (None, None, "missing")
             moving = (acl or {}).get("renaming_from")
             if not item["files"] and not moving:
                 continue
+            index = f"u/{name}/index.html"
+            entry = index if index in item["keys"] else min(item["keys"], default=None)
             out.append({"name": name, "changed": item["changed"],
+                        "path": self.short_path(entry) if entry else None,
                         "state": "ok" if state == "ok" else "unreadable",
                         "moving": moving, **self.describe(acl)})
         return sorted(out, key=lambda a: a["changed"], reverse=True)
@@ -100,7 +106,8 @@ class Panel:
     def describe(self, acl):
         """Access and expiry as the pages show them."""
         acl = acl or {}
-        users = [u.removeprefix("google:") for u in acl.get("users") or [] if isinstance(u, str)]
+        users = list(dict.fromkeys(u.removeprefix("google:") for u in acl.get("users") or []
+                                   if isinstance(u, str)))
         mode = "public" if acl.get("public") is True else "people" if users or acl.get("groups") else "private"
         exp = self.parse_expires(acl.get("expires"))
         left = None
@@ -178,13 +185,16 @@ class Panel:
         """mode private, people or public; emails: addresses already validated, lower case."""
         with self.lock(f"u/{name}/{ACL}"):
             acl, etag = self._editable(name)
-            stored = {u.removeprefix("google:").lower(): u for u in acl.get("users") or []
-                      if isinstance(u, str)}
+            # one address may be listed twice, bare and google:, and those are two identities
+            stored = {}
+            for u in acl.get("users") or []:
+                if isinstance(u, str):
+                    stored.setdefault(u.removeprefix("google:").lower(), []).append(u)
             if mode == "private":
                 acl["users"], acl["groups"] = [], []
             else:
-                # an entry already there is kept as written; a new one is a Google identity
-                acl["users"] = [stored.get(e, "google:" + e) for e in emails]
+                # entries already there are kept as written; a new one is a Google identity
+                acl["users"] = [u for e in emails for u in stored.get(e, ["google:" + e])]
             acl["public"] = mode == "public"
             self._write_acl(name, acl, etag, self._tagging(f"u/{name}/{ACL}"))
 
@@ -405,9 +415,15 @@ def list_page(artifacts, legacy):
         n = e(a["name"], quote=True)
         text, alert = _state(a)
         link = urllib.parse.quote(a["name"])
-        name = f"<b class=name>{n}</b>" if alert else f"<a class=name href=\"/{link}\">{n}</a>"
+        managed = NAME_RE.fullmatch(a["name"]) is not None
+        if not managed:
+            text, alert = f"{text} · cannot be managed here", True
+        name = (f"<b class=name>{n}</b>" if alert or not a["path"] else
+                f"<a class=name href=\"{e(a['path'], quote=True)}\">{n}</a>")
+        manage = (f"<a class=act href=\"/{link}/admin\" aria-label=\"Manage {n}\">Manage</a>"
+                  if managed else "")
         rows.append(f"<li><span class=what>{name}<span class=\"state{' alert' if alert else ''}\">{e(text)}"
-                    f"</span></span><a class=act href=\"/{link}/admin\" aria-label=\"Manage {n}\">Manage</a></li>")
+                    f"</span></span>{manage}</li>")
     body = (f"<p class=muted>Last changed first.</p><ul class=list>{''.join(rows)}</ul>" if rows else
             "<p><b>No artifacts yet.</b></p><p class=muted>When the AI publishes one, it appears here, "
             "open only to you.</p>")
@@ -518,7 +534,8 @@ def artifact_page(a, url, csrf, form=None, errors=None, notice=""):
     form, errors = form or {}, errors or {}
     name = a["name"]
     action = f"/{urllib.parse.quote(name)}/admin"
-    out = [f"<p class=bar><a href=\"/{urllib.parse.quote(name)}\">Open artifact</a>"
+    opens = a.get("path") or "/" + urllib.parse.quote(name)     # no path: a move not finished
+    out = [f"<p class=bar><a href=\"{e(opens, quote=True)}\">Open artifact</a>"
            "<a href=\"/admin\">All artifacts</a></p>"]
     if errors:
         field = next(iter(errors))

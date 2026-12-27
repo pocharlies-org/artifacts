@@ -18,6 +18,8 @@ single decision `decide()`. No client re-implements the decision.
 - Needs: an S3 store (MinIO in the bundled chart, or any S3 endpoint), oauth2-proxy v7.15.6,
   Dex v2.46.1 (built here from pinned source, `dex/`), Traefik 3.5 or later (chart) or Caddy 2
   (compose), a secret store through external-secrets.
+- Reads, read-only, `lan/index.json`, the index the LAN publisher writes (`url`, `title`,
+  `publishedAt`, `expiresAt`), for the older list in `/admin`; the gate's S3 user needs read on it.
 - Depended on by: deployments of the chart, publishers and plugins.
 
 ## Stack and shared components

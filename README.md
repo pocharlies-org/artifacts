@@ -443,7 +443,8 @@ pages without JavaScript; every change is a POST from the panel's own origin wit
 and ACL writes are conditional. A change of access takes up to 30 seconds to be seen.
 
 - The routes of the host must send `/admin` and `/<name>/admin` to the gate (8080), POST included.
-- The gate's S3 user also needs to list `u/`, copy, delete and untag objects under it.
+- The gate's S3 user also needs to list `u/`, copy, delete and untag objects under it, and to
+  read `lan/index.json` for the older list (read only).
 - A number of days needs `gate.lifecycle.enabled=true` (`GATE_LIFECYCLE_URL`): a second container
   with its own S3 user that only adds the rule `ttl-Nd`. It counts from the change.
 - Renaming copies every object and then deletes the old ones; the old address stops opening. A

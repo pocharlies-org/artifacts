@@ -2697,7 +2697,7 @@ class GateHandler(BaseHTTPRequestHandler):
             item = PANEL.get(name)          # the pages show what is stored now
         if item is None:
             raise panel.PanelError("not_found")
-        url = f"{PUBLIC_SCHEME}://{PUBLIC_HOST}/{name}"
+        url = f"{PUBLIC_SCHEME}://{PUBLIC_HOST}" + (item.get("path") or "/" + name)
         csrf = make_csrf(email, "panel", _KEY, now)
         notice = ""
         if failure is not None:
@@ -3109,7 +3109,8 @@ RATE_LIMITER = RateLimiter(STATE)
 REQUESTER_LIMITER = RateLimiter(STATE, REQUESTER_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, per_requester=True)
 REQUESTS = RequestStore(STATE)
 PANEL = panel.Panel(MINIO, ensure_ttl_rule, _grant_lock, parse_identity_address, _parse_expires,
-                    acl_fields_malformed, _forget_acl, time.time)
+                    acl_fields_malformed, _forget_acl, time.time,
+                    short_path)
 NOTIFIER = SlackNotifier(SLACK_BOT_TOKEN) if SLACK_BOT_TOKEN else LogNotifier()
 
 

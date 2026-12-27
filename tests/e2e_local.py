@@ -3566,6 +3566,38 @@ class E2ETest(unittest.TestCase):
         self.assertEqual([TAGS.get(k) for k in self.keys("forever")], [None] * 3)
         self.assertEqual(LIFECYCLE[0], rules)
 
+    def test_panel_links_a_single_file_artifact_to_its_file(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-pdf/e2e-pdf.pdf"] = b"%PDF"
+            OBJECTS["u/e2e-pdf/.acl.json"] = b"{}"
+        self.assertIn('href="/e2e-pdf/e2e-pdf.pdf">e2e-pdf</a>', self.panel("/admin")[1])
+        page = self.panel("/e2e-pdf/admin")[1]
+        self.assertIn('href="/e2e-pdf/e2e-pdf.pdf">Open artifact', page)
+        self.assertIn(f"{self.ORIGIN}/e2e-pdf/e2e-pdf.pdf</code>", page)
+        self.assertEqual(self.change("rename", name="e2e-pdf", new="doc")[0], 303)
+        self.assertIn(f"{self.ORIGIN}/doc/e2e-pdf.pdf</code>", self.panel("/doc/admin")[1])
+        self.assertIn('href="/doc/e2e-pdf.pdf">doc</a>', self.panel("/admin")[1])
+
+    def test_panel_keeps_both_identities_of_one_address(self):
+        self._panel_setup()
+        both = ["bob@example.org", "google:bob@example.org"]
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps({"users": both}).encode()
+        self.assertIn(">\nbob@example.org</textarea>", self.panel("/e2e-panel/admin")[1])
+        self.assertEqual(self.change("access", mode="people", emails="bob@example.org")[0], 303)
+        self.assertEqual(self.acl()["users"], both)
+
+    def test_panel_offers_no_manage_for_a_name_it_cannot_open(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            OBJECTS["u/Informe_v.1/index.html"] = b"x"
+            OBJECTS["u/Informe_v.1/.acl.json"] = b"{}"
+        page = self.panel("/admin")[1]
+        self.assertIn("<b class=name>Informe_v.1</b>", page)
+        self.assertIn("cannot be managed here", page)
+        self.assertNotIn("Manage Informe_v.1", page)
+
     def test_panel_lists_the_older_artifacts(self):
         self._panel_setup()
         with OBJECTS_LOCK:
