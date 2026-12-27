@@ -280,7 +280,8 @@ Prerequisites and what the chart does:
 - The gate code ships in one of two ways (`gate.bakedImage`):
   - **ConfigMap** (default): a stock Python image plus the code mounted from a ConfigMap
     you create from this repo (`kubectl -n sso create configmap artifact-gate-code
-    --from-file=gate/gate.py --from-file=gate/s3client.py --dry-run=client -o yaml | kubectl apply -f -`), same cadence
+    --from-file=gate/gate.py --from-file=gate/s3client.py \
+    --from-file=gate/panel.py --from-file=gate/lifecycle.py --dry-run=client -o yaml | kubectl apply -f -`), same cadence
     as the chart.
   - **Gate image** (`--set gate.bakedImage=true --set gate.bakedImageDigest=sha256:…`): the
     code is inside the image, referenced by digest; no ConfigMap. See [Gate image](#gate-image).
@@ -319,7 +320,7 @@ Prerequisites and what the chart does:
 
 ## Gate image
 
-`gate/Dockerfile` puts `gate/gate.py` and `gate/s3client.py` on a digest-pinned `python:3.12-slim` and nothing else:
+`gate/Dockerfile` puts `gate/{gate,s3client,panel,lifecycle}.py` on a digest-pinned `python:3.12-slim` and nothing else:
 stdlib only (no pip install, no added package, no tests; pending Debian updates are applied at
 build time, so re-running the publish job at the same commit picks up new base fixes), code at
 `/app/gate.py` (the same path and command as
@@ -375,14 +376,14 @@ curl -s http://127.0.0.1:8080/_gate/healthz        # ok
 ```
 
 **Build and check it yourself** (from the repository root; the root `.dockerignore` lets only
-`gate/gate.py` and `gate/s3client.py` into the build context):
+`gate/{gate,s3client,panel,lifecycle}.py` into the build context):
 
 ```bash
 docker build -f gate/Dockerfile --build-arg REVISION="$(git rev-parse HEAD)" -t artifacts-gate:dev .
 tests/gate_image_smoke.sh artifacts-gate:dev "$(git rev-parse HEAD)"
 ```
 
-The compose stack keeps the stock Python image with `gate/gate.py` and `gate/s3client.py` mounted, so edits to the
+The compose stack keeps the stock Python image with `gate/{gate,s3client,panel,lifecycle}.py` mounted, so edits to the
 gate show up without a rebuild.
 
 ## Dex image
@@ -416,7 +417,7 @@ gh attestation verify "oci://ghcr.io/pocharlies-org/artifacts-dex@$digest" \
 ```
 
 **Build and check it yourself** (from the repository root; the root `.dockerignore` lets only
-`gate/gate.py`, `gate/s3client.py` and `dex/dependencies.patch` into the build context):
+`gate/{gate,s3client,panel,lifecycle}.py` and `dex/dependencies.patch` into the build context):
 
 ```bash
 docker build --platform linux/amd64 --provenance=false --sbom=false \
@@ -432,6 +433,23 @@ The smoke test runs the image read-only as `65532:65532` with no capabilities, s
 `/dex/healthz` 200 from a minimal mounted config and checks no file is written.
 `dex/README.md` documents the dependency bump procedure and the full rebuild procedure for a new
 Dex release or CVE.
+
+## Share panel
+
+With `GATE_ADMINS` set, the public listener serves `/admin` (every artifact under `u/`, and the
+older ones listed in `lan/index.json`) and `/<name>/admin`: who opens an artifact (only the
+administrator, a list of Google emails, or anyone), how long it lasts, and its address. Server
+pages without JavaScript; every change is a POST from the panel's own origin with a CSRF token,
+and ACL writes are conditional. A change of access takes up to 30 seconds to be seen.
+
+- The routes of the host must send `/admin` and `/<name>/admin` to the gate (8080), POST included.
+- The gate's S3 user also needs to list `u/`, copy, delete and untag objects under it.
+- A number of days needs `gate.lifecycle.enabled=true` (`GATE_LIFECYCLE_URL`): a second container
+  with its own S3 user that only adds the rule `ttl-Nd`. It counts from the change.
+- Renaming copies every object and then deletes the old ones; the old address stops opening. A
+  failure halfway keeps both and the panel offers to finish.
+- Nothing is promised to be erased at once: on a versioned bucket, what was deleted or expired can
+  be recovered until the bucket's own rules drop the old versions.
 
 ## Publishing
 
@@ -676,6 +694,8 @@ cd deploy/compose && docker compose up -d && docker compose up bootstrap && ./e2
 ```
 gate/gate.py          the gate (stdlib only, two listeners)
 gate/s3client.py      SigV4 signing and the S3 client
+gate/panel.py         the share panel (/admin, /<name>/admin)
+gate/lifecycle.py     second container: adds the expiry rules ttl-Nd
 gate/Dockerfile       the gate image (digest-pinned base, non-root, read-only root filesystem)
 dex/Dockerfile        the Dex image (pinned source, Go builder and distroless base, dependency patch)
 dex/README.md         Dex image rebuild and dependency bump procedure

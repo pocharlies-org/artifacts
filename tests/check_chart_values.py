@@ -769,6 +769,18 @@ refusals = [
 for values, needle in refusals:
     rc, _, err = render(values)
     check(rc != 0 and needle in err, "refused: %s" % json.dumps(values))
+# ---- the expiry container (gate.lifecycle) ----------------------------------------------
+check("lifecycle" not in documents(ok_render())[("Deployment", "artifact-gate")],
+      "no expiry container by default")
+two = documents(ok_render({"gate": {"lifecycle": {"enabled": True}}}))[("Deployment", "artifact-gate")]
+gate_part, lifecycle_part = two.split("        - name: lifecycle\n")
+check("artifact-lifecycle-s3" not in gate_part and "LIFECYCLE_ACCESS_KEY" not in gate_part
+      and lifecycle_part.count("artifact-lifecycle-s3") == 2,
+      "the lifecycle keys are only in the second container")
+check("GATE_LIFECYCLE_URL" in gate_part and "http://127.0.0.1:8082" in gate_part
+      and "shareProcessNamespace: false" in gate_part and "artifact-gate-s3" not in lifecycle_part,
+      "the gate reaches it on localhost; processes are not shared; it has no gate keys")
+
 # ---- external S3, Google only, own routes (tests/fixtures/values_external.yaml) ---------
 p = subprocess.run([HELM, "template", "t", CHART, "-f", VALUES, "-f",
                     os.path.join(HERE, "fixtures", "values_external.yaml")],

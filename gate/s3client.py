@@ -59,7 +59,7 @@ def _lower_headers(headers):
 
 
 class MinioClient:
-    """Tiny path-style S3 client: get/head/put of one object, signed with the given user's keys."""
+    """Tiny path-style S3 client: get/head/put/copy/delete/list, signed with the given user's keys."""
 
     def __init__(self, endpoint, access_key, secret_key, bucket, region="us-east-1"):
         self.endpoint = endpoint.rstrip("/")
@@ -158,15 +158,83 @@ class MinioClient:
         tags, err = self.get_tags_checked(key)
         return tags if err is None else {}
 
-    def put(self, key, data, ctype="application/octet-stream", if_match=None, tagging=None):
+    def put(self, key, data, ctype="application/octet-stream", if_match=None, tagging=None,
+            if_none_match=None):
         """PUT one object, returns the status. if_match: the ETag the caller read; the store
         then writes only if the object is still that version and answers 412 otherwise.
         tagging: the object's tag set in x-amz-tagging form (`ttl=7`); a PUT replaces the tag
-        set, so an overwrite without it leaves the object untagged."""
+        set, so an overwrite without it leaves the object untagged.
+        if_none_match="*": write only if the key holds no object (412 otherwise)."""
         headers = {}
         if if_match:
             headers["if-match"] = if_match
+        if if_none_match:
+            headers["if-none-match"] = if_none_match
         if tagging:
             headers["x-amz-tagging"] = tagging
         status, _, _ = self._call("PUT", key, data, ctype, headers=headers)
         return status
+
+    def head_meta(self, key):
+        """(status, response headers with lower-case names) of a HEAD."""
+        status, _, headers = self._call("HEAD", key)
+        return status, headers
+
+    def list(self, prefix):
+        """Every object under `prefix` as [(key, LastModified as sent)], all pages. Raises
+        ConnectionError when the listing cannot be read whole."""
+        out, token = [], None
+        while True:
+            params = {"list-type": "2", "prefix": prefix}
+            if token:
+                params["continuation-token"] = token
+            query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote, safe="")
+            status, body, _ = self._call("GET", "", query=query)
+            if status != 200:
+                raise ConnectionError(f"minio LIST {prefix}: HTTP {status}")
+            try:
+                root = ET.fromstring(body)
+            except ET.ParseError:
+                raise ConnectionError(f"minio LIST {prefix}: malformed XML") from None
+            fields = {}
+            for el in root:
+                name = el.tag.rsplit("}", 1)[-1]
+                if name == "Contents":
+                    item = {c.tag.rsplit("}", 1)[-1]: c.text or "" for c in el}
+                    out.append((item["Key"], item.get("LastModified", "")))
+                else:
+                    fields[name] = el.text
+            if fields.get("IsTruncated") != "true":
+                return out
+            token = fields.get("NextContinuationToken")
+            if not token:
+                raise ConnectionError(f"minio LIST {prefix}: truncated without a token")
+
+    def copy(self, source, dest, meta, tagging=None):
+        """Server-side copy of `source` to `dest` (they may be the same key), returns the status.
+        meta: the source's head_meta headers, written again because the metadata is replaced.
+        tagging replaces the tag set; without it the store keeps the source's tags. A 200 whose
+        body is not a CopyObjectResult is an error inside a 200 and comes back as 500."""
+        headers = {"x-amz-copy-source": urllib.parse.quote(f"/{self.bucket}/{source}", safe="/-._~"),
+                   "x-amz-metadata-directive": "REPLACE"}
+        for name in ("content-disposition", "content-encoding", "cache-control"):
+            if meta.get(name):
+                headers[name] = meta[name]
+        if tagging:
+            headers["x-amz-tagging-directive"] = "REPLACE"
+            headers["x-amz-tagging"] = tagging
+        status, body, _ = self._call("PUT", dest, b"", meta.get("content-type") or
+                                     "application/octet-stream", headers=headers)
+        if status == 200:
+            try:
+                ok = ET.fromstring(body).tag.rsplit("}", 1)[-1] == "CopyObjectResult"
+            except ET.ParseError:
+                ok = False
+            return 200 if ok else 500
+        return status
+
+    def delete(self, key):
+        return self._call("DELETE", key)[0]
+
+    def delete_tagging(self, key):
+        return self._call("DELETE", key, query="tagging")[0]

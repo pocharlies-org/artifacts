@@ -56,6 +56,10 @@ TRUNCATE = {}
 # TRUNCATE's cut reply (a PUT is applied). A PUT may also get "<status>" (that status, NOT
 # applied) or "applied <status>" (applied, then that status). method is "GET" or "PUT".
 PLAN = {}
+CTYPES = {}        # key -> Content-Type written by a PUT or a copy
+MODIFIED = {}      # key -> Last-Modified of a copy (else LAST_MODIFIED)
+LIFECYCLE = [b""]  # the bucket's lifecycle XML
+LIST_PAGE = 3      # keys per ListObjectsV2 page, small so that pagination is exercised
 
 
 def etag_of(body):
@@ -94,8 +98,69 @@ class MinioHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
+    def _query(self):
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query,
+                                           keep_blank_values=True))
+
+    def _list(self, query):
+        with OBJECTS_LOCK:
+            keys = sorted(k for k in OBJECTS if k.startswith(query.get("prefix", ""))
+                          and k > query.get("continuation-token", ""))
+        page, more = keys[:LIST_PAGE], len(keys) > LIST_PAGE
+        xml = ('<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+               + "".join(f"<Contents><Key>{k}</Key><LastModified>{MODIFIED.get(k, '2026-10-21')}"
+                         "</LastModified></Contents>" for k in page)
+               + f"<IsTruncated>{'true' if more else 'false'}</IsTruncated>"
+               + (f"<NextContinuationToken>{page[-1]}</NextContinuationToken>" if more else "")
+               + "</ListBucketResult>")
+        self._reply(200, xml.encode())
+
+    def do_DELETE(self):
+        key, tagging = self._key(), "tagging" in self._query()
+        step = self._plan("DELETE", key)
+        if step != "ok":
+            return self._reply(int(step), b"Refused")
+        with OBJECTS_LOCK:
+            TAGS.pop(key, None)
+            if not tagging:
+                OBJECTS.pop(key, None)
+        self._reply(204, b"")
+
+    def _copy(self, key, source):
+        """As OVH: without tagging (or an empty one) the source's tags stay, a conditional copy
+        is 501, and an error can arrive inside a 200."""
+        if self.headers.get("x-amz-copy-source-if-match"):
+            return self._reply(501, b"NotImplemented")
+        step = self._plan("COPY", key)
+        if step == "error200":
+            return self._reply(200, b"<Error><Code>InternalError</Code></Error>")
+        if step != "ok":
+            return self._reply(int(step), b"Refused")
+        source = urllib.parse.unquote(source)[len("/artifacts/"):]
+        tagging = self.headers.get("x-amz-tagging")
+        with OBJECTS_LOCK:
+            if source not in OBJECTS:
+                return self._reply(404, b"NoSuchKey")
+            tags = (dict(urllib.parse.parse_qsl(tagging))
+                    if tagging and self.headers.get("x-amz-tagging-directive") == "REPLACE"
+                    else TAGS.get(source))
+            OBJECTS[key] = OBJECTS[source]
+            CTYPES[key] = self.headers.get("Content-Type")
+            MODIFIED[key] = "Thu, 22 Oct 2026 07:28:00 GMT"
+            if tags:
+                TAGS[key] = dict(tags)
+            else:
+                TAGS.pop(key, None)
+        self._reply(200, b"<CopyObjectResult><ETag>x</ETag></CopyObjectResult>")
+
     def do_GET(self):
-        if "tagging" in urllib.parse.urlsplit(self.path).query:
+        query = self._query()
+        if "lifecycle" in query:
+            return (self._reply(200, LIFECYCLE[0]) if LIFECYCLE[0] else
+                    self._reply(404, b"<Error><Code>NoSuchLifecycleConfiguration</Code></Error>"))
+        if "list-type" in query:
+            return self._list(query)
+        if "tagging" in query:
             key = self._key()
             with OBJECTS_LOCK:
                 tags = TAGS.get(key)
@@ -126,19 +191,26 @@ class MinioHandler(BaseHTTPRequestHandler):
         self._reply(200, body, {"ETag": etag_of(body)})
 
     def do_HEAD(self):
+        key = self._key()
         with OBJECTS_LOCK:
-            body = OBJECTS.get(self._key())
+            body = OBJECTS.get(key)
         self.send_response(200 if body is not None else 404)
         if body is not None:
-            self.send_header("Last-Modified", LAST_MODIFIED)
+            self.send_header("Last-Modified", MODIFIED.get(key, LAST_MODIFIED))
             self.send_header("ETag", etag_of(body))
-        self.send_header("Content-Length", "0")
+            self.send_header("Content-Type", CTYPES.get(key) or "text/html")
+        self.send_header("Content-Length", str(len(body or b"")))
         self.end_headers()
 
     def do_PUT(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n)
         key = self._key()
+        if "lifecycle" in self._query():
+            LIFECYCLE[0] = body
+            return self._reply(200, b"")
+        if self.headers.get("x-amz-copy-source"):
+            return self._copy(key, self.headers["x-amz-copy-source"])
         step = self._plan("PUT", key)
         if step == "drop":
             return self._drop()
@@ -153,7 +225,8 @@ class MinioHandler(BaseHTTPRequestHandler):
         if_match, tagging = self.headers.get("If-Match"), self.headers.get("x-amz-tagging")
         with OBJECTS_LOCK:
             current = OBJECTS.get(key)
-            if if_match is not None and (current is None or etag_of(current) != if_match):
+            if ((if_match is not None and (current is None or etag_of(current) != if_match))
+                    or (self.headers.get("If-None-Match") == "*" and current is not None)):
                 status = 412
             else:
                 status = 200
@@ -310,6 +383,9 @@ class E2ETest(unittest.TestCase):
             PUTS.clear()
             TRUNCATE.clear()
             PLAN.clear()
+            CTYPES.clear()
+            MODIFIED.clear()
+            LIFECYCLE[0] = b""
         self.gate._acl_cache.clear()
         # pub artifact without ACL; private artifact with ACL (owner + bob's group); ACL for it
         OBJECTS["pub/free/index.html"] = b"<h1>free</h1>"
@@ -3274,6 +3350,236 @@ class E2ETest(unittest.TestCase):
         hits = [ln for ln in out.splitlines() if sentinel in ln]
         self.assertEqual(hits, [])
         print("SENTINEL_GREP hits=" + str(len(hits)))
+
+    # -- the share panel (panel.py) with the real expiry container (lifecycle.py) -----------
+    ADMIN = "g_alice"
+    ORIGIN = "https://artifacts.test.invalid"
+
+    def _panel_setup(self):
+        import lifecycle
+        from http.server import HTTPServer
+        self._google_users()
+        server = HTTPServer(("127.0.0.1", 0), lifecycle.Handler)
+        server.s3 = self.gate.MinioClient(self.gate.MINIO_ENDPOINT, "lifecycle", "s", "artifacts")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for name, value in (("ADMINS", frozenset({"google:alice@example.org"})),
+                            ("LIFECYCLE_URL", f"http://127.0.0.1:{server.server_address[1]}")):
+            patch = mock.patch.object(self.gate, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-panel/index.html"] = b"<h1>panel</h1>"
+            OBJECTS["u/e2e-panel/a/b.css"] = b"body{}"
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps(
+                {"owner": "google:alice@example.org", "users": [], "groups": [], "expires": None}).encode()
+        LIFECYCLE[0] = (b"<LifecycleConfiguration><Rule><ID>noncurrent-u-7d</ID></Rule>"
+                        b"</LifecycleConfiguration>")
+
+    def panel(self, path, form=None, sid=ADMIN, origin=ORIGIN, method=None):
+        """(status, body, headers) of one panel request; a redirect is not followed."""
+        headers = {"Cookie": f"sid={sid}"} if sid else {}
+        body = None
+        if form is not None:
+            body = urllib.parse.urlencode(form)
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            if origin:
+                headers["Origin"] = origin
+        conn = http_client.HTTPConnection("127.0.0.1", self.port_of(self.gate_public), timeout=30)
+        try:
+            conn.request(method or ("POST" if form is not None else "GET"), path, body=body, headers=headers)
+            r = conn.getresponse()
+            return r.status, r.read().decode(), dict(r.getheaders())
+        finally:
+            conn.close()
+
+    def csrf(self, path="/e2e-panel/admin"):
+        return re.search(r'name=csrf value="([^"]+)"', self.panel(path)[1]).group(1)
+
+    def change(self, action, name="e2e-panel", **fields):
+        return self.panel(f"/{name}/admin", {"csrf": self.csrf(), "action": action, **fields})
+
+    @staticmethod
+    def acl(name="e2e-panel"):
+        with OBJECTS_LOCK:
+            return json.loads(OBJECTS[f"u/{name}/.acl.json"])
+
+    @staticmethod
+    def keys(name):
+        with OBJECTS_LOCK:
+            return sorted(k for k in OBJECTS if k.startswith(f"u/{name}/"))
+
+    def reads(self, sid):
+        return self.auth("/artifacts/u/e2e-panel/index.html", sid)[0]
+
+    def test_panel_private_shared_public(self):
+        self._panel_setup()
+        self.assertEqual((self.reads("g_bob"), self.reads(None)), (403, 401))
+        st, _, h = self.change("access", mode="people", emails="bob@example.org")
+        self.assertEqual((st, h["Location"]), (303, "/e2e-panel/admin?saved=access"))
+        self.assertEqual(self.acl()["users"], ["google:bob@example.org"])
+        self.assertEqual((self.reads("g_bob"), self.reads("alice"), self.reads(None)), (200, 403, 401))
+        self.assertIn("you and 1 person can open it", self.panel(h["Location"])[1])
+        self.assertEqual(self.change("access", mode="public", emails="bob@example.org")[0], 303)
+        self.assertEqual(self.reads(None), 200)
+        # an email typed without choosing its option saves nothing
+        st, page, _ = self.change("access", mode="private", emails="new@example.org")
+        self.assertEqual(st, 422)
+        self.assertIn("new@example.org</textarea>", page)
+        self.assertTrue(self.acl()["public"])
+        self.assertIn("is not a full email", self.change("access", mode="people", emails="a@b")[1])
+        self.assertEqual(self.change("access", mode="private", emails="bob@example.org")[0], 303)
+        self.assertEqual((self.acl()["users"], self.acl()["public"]), ([], False))
+        self.assertEqual((self.reads("g_bob"), self.reads(None)), (403, 401))
+
+    def test_panel_is_for_the_administrator_only(self):
+        self._panel_setup()
+        for path in ("/admin", "/e2e-panel/admin"):
+            for sid in ("g_bob", "alice"):
+                st, page, _ = self.panel(path, sid=sid)
+                self.assertEqual(st, 403, (path, sid))
+                self.assertIn("Use another account", page)
+            st, _, h = self.panel(path, sid=None)
+            self.assertEqual(st, 302)
+            self.assertIn("/oauth2-artifacts/sign_in?rd=", h["Location"])
+        st, page, _ = self.panel("/admin")
+        self.assertEqual(st, 200)
+        self.assertIn('aria-label="Manage e2e-panel"', page)
+        self.assertEqual(self.panel("/nothing/admin")[0], 404)
+        with OBJECTS_LOCK:
+            OBJECTS["u/gone/.acl.json"] = b"{}"                 # only an ACL: does not exist
+        self.assertEqual(self.panel("/gone/admin")[0], 404)
+        self.assertNotIn("gone", self.panel("/admin")[1])
+        with mock.patch.object(self.gate, "ADMINS", frozenset()):
+            self.assertEqual(self.panel("/admin")[0], 404)
+
+    def test_panel_refuses_a_hostile_artifact(self):
+        self._panel_setup()
+        token = self.csrf()
+        before = self.acl()
+        form = {"action": "access", "mode": "public", "emails": ""}
+        for sid in (self.ADMIN, None):
+            for origin in ("null", "https://s3.e-dani.com", None):
+                st, _, _ = self.panel("/e2e-panel/admin", {**form, "csrf": token}, sid=sid, origin=origin)
+                self.assertEqual(st, 403, (sid, origin))
+        for bad in ("", "x.y"):
+            self.assertEqual(self.panel("/e2e-panel/admin", {**form, "csrf": bad})[0], 403)
+        self.assertEqual(self.acl(), before)
+
+    def test_panel_does_not_overwrite_another_writer(self):
+        self._panel_setup()
+        token = self.csrf()
+
+        def other():
+            acl = json.loads(OBJECTS["u/e2e-panel/.acl.json"])
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps({**acl, "users": ["google:x@example.org"]}).encode()
+        with OBJECTS_LOCK:
+            AFTER_GET["u/e2e-panel/.acl.json"] = [lambda: None, other]
+        st, page, _ = self.panel("/e2e-panel/admin", {"csrf": token, "action": "access", "mode": "public"})
+        self.assertEqual(st, 412)
+        self.assertIn("changed while this page was open", page)
+        self.assertEqual(self.acl()["users"], ["google:x@example.org"])
+        self.assertNotIn("public", self.acl())
+
+    def test_panel_expiry(self):
+        self._panel_setup()
+        keys = self.keys("e2e-panel")
+        with OBJECTS_LOCK:
+            PLAN[("COPY", "u/e2e-panel/index.html")] = ["error200"]
+        st, page, _ = self.change("expiry", expires="days", days="45", days_was="")
+        self.assertEqual(st, 503)
+        self.assertIn("only partly applied", page)
+        self.assertIsNotNone(self.acl()["expires"])              # from no end date is shorter: ACL first
+        self.assertEqual(self.change("expiry", expires="days", days="45", days_was="")[0], 303)
+        self.assertEqual([TAGS[k] for k in keys], [{"ttl": "45"}] * len(keys))
+        self.assertEqual(sorted(MODIFIED), [k for k in keys if not k.endswith(".acl.json")])
+        self.assertIn(b"<ID>ttl-45d</ID>", LIFECYCLE[0])
+        self.assertIn(b"<ID>noncurrent-u-7d</ID>", LIFECYCLE[0])
+        day = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 45 * 86400))
+        self.assertEqual(self.acl()["expires"], day)
+        # longer: the date is written last, so the old one rules when a copy fails
+        with OBJECTS_LOCK:
+            PLAN[("COPY", "u/e2e-panel/index.html")] = ["500"]
+        st, page, _ = self.change("expiry", expires="days", days="90", days_was="45")
+        self.assertIn("still expires on", page)
+        self.assertEqual(self.acl()["expires"], day)
+        # shorter: the ACL first, so the new date rules even when a copy fails
+        with OBJECTS_LOCK:
+            PLAN[("COPY", "u/e2e-panel/a/b.css")] = ["500"]
+        st, page, _ = self.change("expiry", expires="days", days="7", days_was="45")
+        self.assertIn("already closes on", page)
+        self.assertNotEqual(self.acl()["expires"], day)
+        st, page, _ = self.change("expiry", expires="never", days="9", days_was="7")
+        self.assertEqual(st, 422)
+        for bad in ("0", "3651", "1.5", ""):
+            self.assertEqual(self.change("expiry", expires="days", days=bad)[0], 422, bad)
+        self.assertEqual(self.change("expiry", expires="never", days="7", days_was="7")[0], 303)
+        self.assertEqual([TAGS.get(k) for k in keys], [None] * len(keys))
+        self.assertIsNone(self.acl()["expires"])
+
+    def test_panel_extends_an_expired_artifact(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps({"expires": "2020-01-01"}).encode()
+        self.assertIn("This artifact expired on 1 January 2020", self.panel("/e2e-panel/admin")[1])
+        self.assertEqual(self.change("expiry", expires="days", days="30", days_was="30")[0], 303)
+        self.assertEqual(self.reads(self.ADMIN), 200)
+
+    def test_panel_rename(self):
+        self._panel_setup()
+        self.assertEqual(self.change("expiry", expires="days", days="45")[0], 303)
+        with OBJECTS_LOCK:
+            OBJECTS["u/taken/index.html"] = b"x"
+        before = dict(OBJECTS)
+        st, page, _ = self.change("rename", new="taken")
+        self.assertEqual(st, 422)
+        self.assertIn("already in use", page)
+        self.assertEqual(OBJECTS, before)
+        for bad in ("admin", "No", "e2e-panel"):
+            self.assertEqual(self.change("rename", new=bad)[0], 422, bad)
+        with OBJECTS_LOCK:
+            PLAN[("COPY", "u/new-name/index.html")] = ["error200"]
+        st, page, _ = self.change("rename", new="new-name")
+        self.assertEqual(st, 503)
+        self.assertEqual(self.acl("new-name")["renaming_from"], "e2e-panel")
+        self.assertEqual(len(self.keys("e2e-panel")), 3)           # nothing deleted
+        for path in ("/e2e-panel/admin", "/new-name/admin"):
+            self.assertIn("Finish moving to new-name", self.panel(path)[1], path)
+        self.assertIn("Moving from e2e-panel", self.panel("/admin")[1])
+        self.assertEqual(self.change("access", mode="public")[0], 409)
+        st, _, h = self.change("rename", new="new-name")
+        self.assertEqual((st, h["Location"]), (303, "/new-name/admin?saved=address"))
+        self.assertEqual(self.keys("e2e-panel"), [])
+        self.assertNotIn("renaming_from", self.acl("new-name"))
+        self.assertEqual([TAGS[k] for k in self.keys("new-name")], [{"ttl": "45"}] * 3)
+        self.assertEqual(self.panel("/e2e-panel/admin")[0], 404)
+        self.assertEqual(self.auth("/artifacts/u/e2e-panel/index.html", self.ADMIN)[0], 404)
+        self.assertEqual(self.auth("/artifacts/u/new-name/index.html", self.ADMIN)[0], 200)
+
+    def test_panel_rename_without_expiry_has_no_tag_and_no_rule(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            TAGS["u/e2e-panel/index.html"] = {"ttl": "7"}       # the copy would keep it
+        rules = LIFECYCLE[0]
+        self.assertEqual(self.change("rename", new="forever")[0], 303)
+        self.assertEqual([TAGS.get(k) for k in self.keys("forever")], [None] * 3)
+        self.assertEqual(LIFECYCLE[0], rules)
+
+    def test_panel_lists_the_older_artifacts(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            OBJECTS["lan/index.json"] = json.dumps({"artifacts": [
+                {"url": "https://s3.e-dani.com/artifacts/lan/a.html", "title": "Old <one>"},
+                {"url": "javascript:alert(1)", "title": "no"},
+                {"url": "https://x/expired", "expiresAt": "2020-01-01"}]}).encode()
+        page = self.panel("/admin")[1]
+        self.assertIn("Older artifacts (1)", page)
+        self.assertIn("Old &lt;one&gt;", page)
+        self.assertNotIn("javascript:", page)
+        with OBJECTS_LOCK:
+            OBJECTS["lan/index.json"] = b"{"
+        self.assertIn("could not be loaded", self.panel("/admin")[1])
 
 
 if __name__ == "__main__":

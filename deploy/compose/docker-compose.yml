@@ -178,6 +178,8 @@ services:
     volumes:
       - ../../gate/gate.py:/app/gate.py:ro
       - ../../gate/s3client.py:/app/s3client.py:ro
+      - ../../gate/panel.py:/app/panel.py:ro
+      - ../../gate/lifecycle.py:/app/lifecycle.py:ro
       - ./secrets/dev-hmac-key:/secrets/hmac-key:ro
     depends_on: {minio: {condition: service_healthy}}
 

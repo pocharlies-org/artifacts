@@ -52,7 +52,7 @@ Copy the image by digest into the deployment registry and pin it by digest in th
 the chart runs the pod as `dex.runAsUser`/`dex.runAsGroup` `65532`, matching the image user.
 
 **Build and check it yourself** (from the repository root; the root `.dockerignore` lets only
-`gate/gate.py`, `gate/s3client.py` and `dex/dependencies.patch` into the build context):
+`gate/{gate,s3client,panel,lifecycle}.py` and `dex/dependencies.patch` into the build context):
 
 ```bash
 docker build --platform linux/amd64 --provenance=false --sbom=false \

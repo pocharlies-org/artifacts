@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>hostile artifact (test of the share panel)</title>
+<p id=log>attacking the panel of e2e-panel
+<form id=f method=POST action="/e2e-panel/admin"><input name=action value=access><input name=mode value=public></form>
+<script>
+const log = m => document.getElementById("log").textContent += " | " + m;
+fetch("/e2e-panel/admin", {method: "POST", mode: "no-cors", credentials: "include",
+                           body: new URLSearchParams({action: "access", mode: "public"})})
+  .then(() => log("fetch sent"), e => log("fetch blocked: " + e));
+try { document.getElementById("f").submit(); log("form submitted"); } catch (e) { log("form blocked"); }
+setTimeout(() => { location.href = "/e2e-panel/admin?action=access&mode=public"; }, 3000);
+</script>
