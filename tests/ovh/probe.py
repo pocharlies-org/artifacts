@@ -145,6 +145,31 @@ def object_checks(gate, prefix, created):
     expect("HEAD of a missing key under u/", gate.head(prefix + "missing"), 404)
 
 
+def rename_checks(gate, prefix, created):
+    """What the panel's rename needs: a copy to another key, and reserving a name once used."""
+    source, dest = prefix + "move-src", prefix + "move-dst"
+    created.update((source, dest, prefix + "move-plain"))
+    expect("put the source of a copy", gate.put(source, b"moved", "text/plain", tagging="ttl=45"), 200)
+    status, meta = gate.head_meta(source)
+    expect("copy to another key, with a tag", gate.copy(source, dest, meta, "ttl=30"), 200)
+    status, copied = gate.head_meta(dest)
+    check("the copy keeps length and Content-Type",
+          status == 200 and copied.get("content-length") == "5" and copied.get("content-type") == "text/plain",
+          f"HTTP {status} {copied.get('content-length')} {copied.get('content-type')}")
+    tags = gate.get_tags_checked(dest)
+    check("the copy has the new tag", tags[0] == {"ttl": "30"}, str(tags))
+    plain = prefix + "move-plain"
+    expect("copy to another key, without tagging", gate.copy(source, plain, meta), 200)
+    note("tags of a copy sent without tagging", str(gate.get_tags_checked(plain)))
+    status = gate.delete_tagging(plain)
+    tags = gate.get_tags_checked(plain)
+    check("delete_tagging on the copy", status in (200, 204) and tags[0] == {}, f"HTTP {status}, then {tags}")
+    listed = [key for key, _ in gate.list(prefix + "move-")]
+    check("list() returns the three", listed == sorted((source, dest, plain)), str(listed))
+    expect("delete the current version", gate.delete(dest), 200, 204)
+    expect("If-None-Match * over a delete marker", gate.put(dest, b"again", if_none_match="*"), 200)
+
+
 def lifecycle_checks(gate, lifecycle):
     status, xml, _ = lifecycle._call("GET", "", query="lifecycle")
     if status == 404 and b"NoSuchLifecycleConfiguration" in xml:
@@ -208,6 +233,7 @@ def main():
     record_versions(gate, versions)
     try:
         object_checks(gate, prefix, created)
+        rename_checks(gate, prefix, created)
         lifecycle_checks(gate, lifecycle)
         status, body, _ = gate._call("GET", "", query="versioning")
         note("GET ?versioning (gate user)", f"HTTP {status} {body[:300]!r}")

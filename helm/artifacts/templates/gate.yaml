@@ -1,4 +1,4 @@
-{{- /* artifact-gate. Stdlib service (gate/gate.py and gate/s3client.py), run as /app/gate.py in one of two
+{{- /* artifact-gate. Stdlib service (gate/{gate,s3client,panel,lifecycle}.py), run as /app/gate.py in one of two
        modes (values.yaml "gate"):
          gate.bakedImage=false (default): gate.image (stock Python) + the code mounted from the
                                 ConfigMap <sso>/artifact-gate-code, recreated from git on every deploy.
@@ -8,7 +8,7 @@
        Lives in the sso namespace because traefik must be able to watch its routes there.
 
        Two listeners, one process: the public surface (request-access: /_gate/request|approve|deny,
-       405 on writes) is served on 8080 = the port the public IngressRoute points at; the decision
+       and the share panel: /admin, /<name>/admin; 405 on other writes) is served on 8080 = the port the public IngressRoute points at; the decision
        endpoints /_gate/auth, /_gate/pub-auth (the anonymous pub/ decision) and /_gate/plugin/authz
        exist ONLY on values.gate.authPort (8081), which no public route references. The gate
        itself 404s them on the public listener, so even a misrouted route cannot drive a decision.
@@ -71,6 +71,8 @@
 {{- if not (kindIs "slice" $admins) }}
 {{- fail (printf "gate.admins must be a list of emails, got %v" $admins) }}
 {{- end }}
+{{- $lifecycle := .Values.gate.lifecycle | default dict }}
+{{- $expiry := eq (include "artifacts.flag" (list "gate.lifecycle.enabled" $lifecycle.enabled)) "true" }}
 {{- $s3Endpoint := .Values.gate.s3Endpoint | default "" }}
 {{- if and $s3Endpoint (not (regexMatch "^https?://[a-z0-9.-]+(:[0-9]{1,5})?$" $s3Endpoint)) }}
 {{- fail (printf "gate.s3Endpoint must be http(s)://<host>[:port] without a path, got %q" $s3Endpoint) }}
@@ -164,6 +166,9 @@ spec:
         app.kubernetes.io/part-of: artifacts
     spec:
       automountServiceAccountToken: false   # the gate never talks to the Kubernetes API
+      {{- if $expiry }}
+      shareProcessNamespace: false   # the gate never sees the expiry container's keys
+      {{- end }}
       {{- with include "artifacts.podPlacement" . }}{{ . | nindent 6 }}{{- end }}
       securityContext:
         runAsNonRoot: true
@@ -222,6 +227,10 @@ spec:
             - name: GATE_UPSTREAM_SIGNING
               value: "false"
             {{- end }}
+            {{- if $expiry }}
+            - name: GATE_LIFECYCLE_URL
+              value: http://127.0.0.1:{{ $lifecycle.port }}
+            {{- end }}
             - name: GATE_ANONYMOUS_PUB_ENABLED
               value: {{ .Values.artifactsGate.anonymousPubEnabled | quote }}
             - name: HMAC_KEY_FILE
@@ -256,7 +265,7 @@ spec:
               valueFrom:
                 secretKeyRef: {name: {{ .Values.gate.slackSecretName }}, key: bot-token, optional: true}
           ports:
-            - {name: http, containerPort: 8080, protocol: TCP}   # public request-access surface
+            - {name: http, containerPort: 8080, protocol: TCP}   # public request-access and share panel surface
             - {name: auth, containerPort: {{ .Values.gate.authPort }}, protocol: TCP}  # forwardAuth only
           livenessProbe:
             httpGet: {path: /_gate/healthz, port: http}
@@ -278,6 +287,39 @@ spec:
             - {name: code, mountPath: /app, readOnly: true}
             {{- end }}
             - {name: hmac-key, mountPath: /secrets, readOnly: true}
+        {{- if $expiry }}
+        - name: lifecycle
+          image: {{ $gateImage }}
+          command: ["python3", "/app/lifecycle.py"]
+          env:
+            - name: MINIO_ENDPOINT
+              value: {{ $s3Endpoint | default (printf "http://%s.%s.svc.cluster.local:%v" .Values.minio.service .Values.minio.namespace .Values.minio.port) }}
+            {{- with .Values.gate.s3Region }}
+            - name: GATE_S3_REGION
+              value: {{ . | quote }}
+            {{- end }}
+            - name: GATE_BUCKET
+              value: {{ include "artifacts.bucket" . | quote }}
+            - name: LIFECYCLE_PORT
+              value: {{ $lifecycle.port | quote }}
+            - name: LIFECYCLE_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ $lifecycle.s3SecretName }}, key: access-key}
+            - name: LIFECYCLE_SECRET_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ $lifecycle.s3SecretName }}, key: secret-key}
+          resources:
+            {{- toYaml (required "gate.lifecycle.resources is required" $lifecycle.resources) | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- if not $baked }}
+          volumeMounts:
+            - {name: code, mountPath: /app, readOnly: true}
+          {{- end }}
+        {{- end }}
       volumes:
         {{- if not $baked }}
         - name: code

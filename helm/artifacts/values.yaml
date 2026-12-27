@@ -163,11 +163,12 @@ artifactsGate:
   anonymousPubThroughGate: false
 
 gate:
-  # How the gate code reaches the pod. Both modes run the same files, /app/gate.py and /app/s3client.py.
+  # How the gate code reaches the pod. Both modes run the same files: /app/{gate,s3client,panel,lifecycle}.py.
   #   bakedImage: false (default) — the stock Python image below (gate.image) with the code
   #     mounted from ConfigMap <sso>/artifact-gate-code, which you recreate from gate/
   #     on every deploy, e.g.:
   #       kubectl -n sso create configmap artifact-gate-code --from-file=gate/gate.py --from-file=gate/s3client.py \
+  #         --from-file=gate/panel.py --from-file=gate/lifecycle.py \
   #         --dry-run=client -o yaml | kubectl apply -f -
   #   bakedImage: true — the gate image built from gate/Dockerfile (published by
   #     .github/workflows/publish.yml, see README "Gate image") with the code inside: no
@@ -227,6 +228,16 @@ gate:
   readS3SecretName: artifact-gate-read-s3
   keysSecretName: artifact-gate-keys    # key hmac-key (signs CSRF + approve/deny tokens)
   slackSecretName: artifact-gate-slack  # key bot-token (optional; gate logs instead if absent)
+  # Second container (lifecycle.py, 127.0.0.1 only) that adds the rules ttl-Nd for the share
+  # panel. Off: the panel cannot set a number of days. s3SecretName: a user of its own, keys
+  # access-key/secret-key, that may only read and write the bucket's lifecycle.
+  lifecycle:
+    enabled: false
+    port: 8082
+    s3SecretName: artifact-lifecycle-s3
+    resources:
+      requests: {cpu: 5m, memory: 32Mi}
+      limits: {cpu: 100m, memory: 96Mi}
 
 # ---- plugins (docs/plugins.md) ----------------------------------------------------------
 # Each entry renders one route on the artifacts host and gets the bucket prefix

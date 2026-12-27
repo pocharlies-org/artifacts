@@ -4,4 +4,6 @@
 *
 !gate/gate.py
 !gate/s3client.py
+!gate/panel.py
+!gate/lifecycle.py
 !dex/dependencies.patch

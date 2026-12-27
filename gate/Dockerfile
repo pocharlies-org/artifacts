@@ -1,4 +1,4 @@
-# artifact-gate image: the stdlib-only gate/gate.py and gate/s3client.py on a digest-pinned Python base.
+# artifact-gate image: the stdlib-only gate/{gate,s3client,panel,lifecycle}.py on a digest-pinned Python base.
 # No pip install, no added package, no tests. Same code, same command and same path
 # (/app/gate.py) as the ConfigMap mode of the Helm chart, so both modes run identical code.
 #
@@ -32,11 +32,11 @@ RUN apt-get update \
 # Root-owned and read-only for everyone: the runtime user can read the code, never change it.
 # WORKDIR creates /app as 0755 first: COPY --chmod would otherwise create it 0444 (not traversable).
 WORKDIR /app
-COPY --chown=0:0 --chmod=0444 gate/gate.py gate/s3client.py /app/
+COPY --chown=0:0 --chmod=0444 gate/gate.py gate/s3client.py gate/panel.py gate/lifecycle.py /app/
 
 # Numeric uid/gid (Kubernetes runAsNonRoot can verify it); the chart runs the pod as 1000:1000.
 USER 1000:1000
 
-# 8080 public request-access surface, 8081 decision listener (GATE_PORT / GATE_AUTH_PORT).
+# 8080 public request-access and share panel surface, 8081 decision listener (GATE_PORT / GATE_AUTH_PORT).
 EXPOSE 8080 8081
 CMD ["python3", "/app/gate.py"]

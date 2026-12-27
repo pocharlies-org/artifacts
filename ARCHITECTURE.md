@@ -18,10 +18,16 @@ single decision `decide()`. No client re-implements the decision.
 - Needs: an S3 store (MinIO in the bundled chart, or any S3 endpoint), oauth2-proxy v7.15.6,
   Dex v2.46.1 (built here from pinned source, `dex/`), Traefik 3.5 or later (chart) or Caddy 2
   (compose), a secret store through external-secrets.
+- Reads, read-only, `lan/index.json`, the index the LAN publisher writes (`url`, `title`,
+  `publishedAt`, `expiresAt`), for the older list in `/admin`; the gate's S3 user needs read on it.
 - Depended on by: deployments of the chart, publishers and plugins.
 
 ## Stack and shared components
 - `gate/gate.py`: HTTP handler and authorization decision. `gate/s3client.py`: SigV4 and S3 calls.
+- `gate/panel.py`: share panel (who opens an artifact, how long it lasts, its address), only for
+  `GATE_ADMINS`; it gets the S3 client and the ACL rules passed in and does not import the gate.
+- `gate/lifecycle.py`: second container on 127.0.0.1 with its own S3 user; it only adds `ttl-Nd`
+  rules.
 - Stdlib only: no pip install in the gate image.
 - `helm/artifacts`, `deploy/compose`.
 
@@ -47,5 +53,7 @@ ghcr.io on `main`. Deployments pin images by digest.
   you do not own entirely.
 - One gate replica, `Recreate`: write locks are in process.
 - Measured on OVH (`tests/ovh/probe.py`, 2026-12-26): a copy does not drop a tag (use
-  `DELETE ?tagging`), a conditional copy answers 501, and the house bucket is versioned: a delete
-  only adds a marker and no lifecycle rule expires old versions.
+  `DELETE ?tagging`), a conditional copy answers 501, a copy without tagging keeps the source's
+  tags, and the house bucket is versioned: a delete only adds a marker. Its rules
+  `noncurrent-u-7d` and `expired-markers-u` drop old versions of `u/` after 7 days, so what is
+  deleted or expired stays recoverable that long.

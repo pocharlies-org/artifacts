@@ -118,8 +118,9 @@ gate's own least-privilege S3 user):
 Two listeners, one process (— the forwardAuth decision endpoint and the
 public surface must not share a port):
 
-    GATE_PORT      (default 8080) public listener: the request-access surface only
-                   (/_gate/request|approve|deny, 405 on writes, /_gate/healthz). It NEVER serves
+    GATE_PORT      (default 8080) public listener: the request-access surface
+                   (/_gate/request|approve|deny), the share panel (/admin, /<name>/admin, only with
+                   GATE_ADMINS) and /_gate/healthz; 405 on other writes. It NEVER serves
                    /_gate/auth: a server without an explicit gate_mode is treated as public, so the
                    decision endpoint is fail-closed here even if a route misdirects public traffic.
     GATE_AUTH_PORT (default 8081) decision listener: /_gate/auth (traefik's forwardAuth target,
@@ -139,7 +140,10 @@ allowed only for public u/ artifacts, and for pub/ keys while GATE_ANONYMOUS_PUB
 prefix (GATE_PLUGIN_PREFIX, default "_plugins"), gate state (GATE_STATE_PREFIX) and `_mcp/`
 are never served on any route.
 
-Two files (this one and s3client.py), stdlib only, mounted from a ConfigMap onto a digest-pinned python:3.12-slim.
+The share panel (panel.py) is served to GATE_ADMINS at /admin and /<name>/admin of the public
+listener; a number of days needs the expiry container (lifecycle.py, GATE_LIFECYCLE_URL).
+
+Stdlib only (this file, s3client.py, panel.py, and lifecycle.py for the other container), mounted from a ConfigMap onto a digest-pinned python:3.12-slim.
 Configuration is env-only (see CONFIG below); secrets come from k8s secrets.
 """
 
@@ -166,6 +170,7 @@ from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import panel
 from s3client import MinioClient, sigv4_headers
 
 LOG = logging.getLogger("artifact-gate")
@@ -452,6 +457,8 @@ ADMINS = _parse_admins(_env("GATE_ADMINS", ""))
 SHORT_URLS = _bool_env("GATE_SHORT_URLS", False)
 # false: no access requests: /_gate/request|approve|deny are 404 and the deny page has no button.
 REQUEST_ACCESS = _bool_env("GATE_REQUEST_ACCESS", True)
+# The expiry container next to the gate (lifecycle.py). Empty: the panel cannot set a number of days.
+LIFECYCLE_URL = _env("GATE_LIFECYCLE_URL", "")
 
 def _load_hmac_key(b64, path):
     """Load the HMAC key from base64 env (HMAC_KEY_B64) or a file (HMAC_KEY_FILE).
@@ -1683,6 +1690,8 @@ POST_BODY_MAX = 16 * 1024
 _POST_PATHS = {"public": ("/_gate/request", "/_gate/approve", "/_gate/deny"),
                "auth": ("/_gate/plugin/authz",)}
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,10}")
+# The share panel (only with GATE_ADMINS): /admin and /<name>/admin of the public listener.
+_PANEL_RE = re.compile(r"/admin|/([A-Za-z0-9._-]+)/admin")
 # After a refusal that leaves request bytes unsent or unread, the gate closes the connection
 # and first discards at most this much, for at most this long, so the client (or the proxy in
 # front) reads the answer instead of a TCP reset.
@@ -2619,6 +2628,86 @@ class GateHandler(BaseHTTPRequestHandler):
         except ConnectionError as e:
             LOG.error("request %s decided, owner's open requests not updated: %s", rec["id"], e)
 
+    # -- share panel -----------------------------------------------------------------
+    def _handle_panel(self, method, name):
+        """/admin (name None) and /<name>/admin, for GATE_ADMINS only. Every change is a POST
+        from this very origin with a CSRF token of this session."""
+        path = f"/{name}/admin" if name else "/admin"
+        self._email = None
+        if method not in ("GET", "HEAD") and not (method == "POST" and name):
+            return self._send(405, self._page("Method not allowed", "<p>Nothing here.</p>"))
+        if method == "POST":
+            # first of all: a sandboxed artifact (Origin: null) or a sibling host gets 403,
+            # with or without a session
+            if self.headers.get("Origin") != f"{PUBLIC_SCHEME}://{PUBLIC_HOST}":
+                LOG.warning("panel: POST %s from another origin refused", path)
+                return self._send(403, self._page("Bad request", "<p>Not sent from this site.</p>"))
+        email, _groups, status = self._authenticate()
+        if status == 401:
+            return self._send(302, b"", "text/plain", extra={"Location": proxy_url("sign_in", path)})
+        if status == 403:
+            return self._send(403, self._refused_page(path))
+        if status == 500:
+            return self._send(500, self._page("Error", "<p>Identity backend error.</p>"))
+        self._email = email
+        if email not in ADMINS:
+            return self._send(403, self._account_page(
+                "Access required", "<p>You do not have access to this page.</p>",
+                "<p>Only the administrator can manage artifacts.</p>", path))
+        try:
+            if name is None:
+                return self._send(200, self._page("Artifacts", panel.list_page(PANEL.list(), PANEL.legacy()),
+                                                  css=panel.CSS))
+            return self._panel_artifact(method, name, email)
+        except panel.PanelError as e:
+            LOG.error("panel: %s: %s", path, e)
+            if e.kind == "not_found":
+                return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
+            return self._send(503, self._page("Storage unavailable",
+                                              "<p>The storage did not answer. Nothing was changed: try "
+                                              "again in a minute.</p><p><a href=\"/admin\">All artifacts</a></p>"))
+
+    def _panel_artifact(self, method, name, email):
+        item = PANEL.get(name) if panel.NAME_RE.fullmatch(name) else None
+        now = int(time.time())
+        form = self._form() if method == "POST" else {}
+        errors, failure, status = {}, None, 200
+        if method == "POST":
+            if not check_csrf(form.get("csrf", ""), _KEY, email, "panel", now):
+                LOG.warning("panel: csrf rejected user=%s artifact=%s", email, name)
+                failure, status = panel.PanelError("stale"), 403
+            elif item is None and form.get("action") != "rename":
+                raise panel.PanelError("not_found")
+            else:
+                try:
+                    errors, shown = panel.submit(PANEL, name, form, item or PANEL.describe(None))
+                except panel.PanelError as e:
+                    if e.kind == "not_found":
+                        raise
+                    LOG.error("panel: %s of %s by %s: %s", form.get("action"), name, email, e)
+                    failure = e
+                    status = {"conflict": 412, "moving": 409, "unreadable": 409}.get(e.kind, 503)
+                else:
+                    if not errors:
+                        LOG.info("panel: %s of %s by %s -> %s", form.get("action"), name, email, shown)
+                        saved = {"access": "access", "expiry": "duration"}.get(form.get("action"), "address")
+                        return self._send(303, b"", "text/plain",
+                                          extra={"Location": f"/{shown}/admin?saved={saved}"})
+                    status = 422
+            item = PANEL.get(name)          # the pages show what is stored now
+        if item is None:
+            raise panel.PanelError("not_found")
+        url = f"{PUBLIC_SCHEME}://{PUBLIC_HOST}" + (item.get("path") or "/" + name)
+        csrf = make_csrf(email, "panel", _KEY, now)
+        notice = ""
+        if failure is not None:
+            notice = panel.error_notice(failure, item, form, name, csrf)
+        elif method != "POST":
+            saved = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("saved", [""])[0]
+            notice = panel.saved_notice(saved, item, url)
+        return self._send(status, self._page(name, panel.artifact_page(item, url, csrf, form, errors, notice),
+                                             css=panel.CSS))
+
     # -- routing ---------------------------------------------------------------------
     def do_GET(self):  # noqa: N802
         self._route("GET")
@@ -2652,7 +2741,9 @@ class GateHandler(BaseHTTPRequestHandler):
         mode = getattr(self.server, "gate_mode", "public")
         # Request body (see POST_BODY_MAX): read only for a POST endpoint of this listener.
         no_requests = not REQUEST_ACCESS and mode == "public" and path in _POST_PATHS["public"]
-        if method == "POST" and path in _POST_PATHS.get(mode, ()) and not no_requests:
+        shared = _PANEL_RE.fullmatch(path) if ADMINS and mode == "public" else None
+        takes_body = path in _POST_PATHS.get(mode, ()) or (shared is not None and shared.group(1))
+        if method == "POST" and takes_body and not no_requests:
             body = self._read_post_body(as_json=(path == "/_gate/plugin/authz"))
             if body is None:
                 return None
@@ -2693,6 +2784,8 @@ class GateHandler(BaseHTTPRequestHandler):
             return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
         if no_requests:
             return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
+        if shared:
+            return self._handle_panel(method, shared.group(1))
         if path == "/_gate/request" and method == "POST":
             return self._handle_request_access()
         if path == "/_gate/approve":
@@ -2886,6 +2979,25 @@ def _confirm_unknown_write(minio, acl_key, requester, failure, cause):
     return False, f"{failure}; not listed on a re-read"
 
 
+def ensure_ttl_rule(days):
+    """Ask the expiry container for the rule `ttl-<days>d`; PanelError when it is not ensured."""
+    if not LIFECYCLE_URL:
+        raise panel.PanelError("store", "GATE_LIFECYCLE_URL is not set")
+    req = urllib.request.Request(LIFECYCLE_URL.rstrip("/") + "/ttl-rule", method="POST",
+                                 data=json.dumps({"days": days}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+    except (OSError, http.client.HTTPException) as e:
+        raise panel.PanelError("store", f"the expiry rule was not ensured: {type(e).__name__}") from None
+
+
+def _forget_acl(acl_key):
+    with _acl_lock:
+        _acl_cache.pop(acl_key, None)
+
+
 def _canonical_grant_requester(requester, provider):
     """The entry to store in the ACL `users` list: a `google:...` requester (or any requester of
     a Google session) becomes the canonical `google:<ascii-lowercased-email>`; a Microsoft UPN
@@ -2996,6 +3108,9 @@ STATE = MinioStateStore(MINIO)
 RATE_LIMITER = RateLimiter(STATE)
 REQUESTER_LIMITER = RateLimiter(STATE, REQUESTER_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, per_requester=True)
 REQUESTS = RequestStore(STATE)
+PANEL = panel.Panel(MINIO, ensure_ttl_rule, _grant_lock, parse_identity_address, _parse_expires,
+                    acl_fields_malformed, _forget_acl, time.time,
+                    short_path)
 NOTIFIER = SlackNotifier(SLACK_BOT_TOKEN) if SLACK_BOT_TOKEN else LogNotifier()
 
 
