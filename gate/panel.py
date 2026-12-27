@@ -14,6 +14,7 @@ NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 RESERVED = ("admin", "dex", "artifacts", "oauth2-artifacts")
 DAYS_MAX = 3650
 ACL = ".acl.json"
+# CONTRACT: artifacts.legacy-index.v1
 LEGACY_INDEX = "lan/index.json"
 
 
