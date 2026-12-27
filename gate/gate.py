@@ -118,8 +118,9 @@ gate's own least-privilege S3 user):
 Two listeners, one process (— the forwardAuth decision endpoint and the
 public surface must not share a port):
 
-    GATE_PORT      (default 8080) public listener: the request-access surface only
-                   (/_gate/request|approve|deny, 405 on writes, /_gate/healthz). It NEVER serves
+    GATE_PORT      (default 8080) public listener: the request-access surface
+                   (/_gate/request|approve|deny), the share panel (/admin, /<name>/admin, only with
+                   GATE_ADMINS) and /_gate/healthz; 405 on other writes. It NEVER serves
                    /_gate/auth: a server without an explicit gate_mode is treated as public, so the
                    decision endpoint is fail-closed here even if a route misdirects public traffic.
     GATE_AUTH_PORT (default 8081) decision listener: /_gate/auth (traefik's forwardAuth target,

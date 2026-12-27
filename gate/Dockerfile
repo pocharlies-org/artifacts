@@ -37,6 +37,6 @@ COPY --chown=0:0 --chmod=0444 gate/gate.py gate/s3client.py gate/panel.py gate/l
 # Numeric uid/gid (Kubernetes runAsNonRoot can verify it); the chart runs the pod as 1000:1000.
 USER 1000:1000
 
-# 8080 public request-access surface, 8081 decision listener (GATE_PORT / GATE_AUTH_PORT).
+# 8080 public request-access and share panel surface, 8081 decision listener (GATE_PORT / GATE_AUTH_PORT).
 EXPOSE 8080 8081
 CMD ["python3", "/app/gate.py"]

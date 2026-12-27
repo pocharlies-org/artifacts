@@ -25,7 +25,7 @@ class PanelError(Exception):
 
     def __init__(self, kind, detail="", shortening=False):
         super().__init__(f"{kind}: {detail}" if detail else kind)
-        self.kind, self.detail, self.shortening = kind, detail, shortening
+        self.kind, self.shortening = kind, shortening
 
 
 class Panel:
