@@ -441,6 +441,10 @@ older ones listed in `lan/index.json`) and `/<name>/admin`: who opens an artifac
 administrator, a list of Google emails, or anyone), how long it lasts, and its address. Server
 pages without JavaScript; every change is a POST from the panel's own origin with a CSRF token,
 and ACL writes are conditional. A change of access takes up to 30 seconds to be seen.
+An administrator who opens `/<name>` in a browser lands on `/<name>/admin` (admin mode): the
+page shows the artifact itself in a same-origin iframe (`?raw=1`, same sandbox CSP) above the
+controls. Other visitors and every refusal get the same read as before; `/<name>?raw=1` shows
+an administrator the plain artifact.
 
 - The routes of the host must send `/admin` and `/<name>/admin` to the gate (8080), POST included.
 - The gate's S3 user also needs to list `u/`, copy, delete and untag objects under it, and to

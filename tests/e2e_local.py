@@ -3613,6 +3613,125 @@ class E2ETest(unittest.TestCase):
             OBJECTS["lan/index.json"] = b"{"
         self.assertIn("could not be loaded", self.panel("/admin")[1])
 
+    # -- admin mode on opening an artifact (INFRA-2418) ----------------------------------
+    def test_admin_mode_opens_an_artifact_on_its_panel(self):
+        self._panel_setup()
+        uri = "/artifacts/u/e2e-panel/index.html"
+        st, body, h = self.nav(uri, self.ADMIN, view="")
+        self.assertEqual((st, body), (302, ""))
+        self.assertEqual(h["Location"], f"{self.ORIGIN}/e2e-panel/admin")
+        for name in ("Authorization", "X-Amz-Date", "X-Amz-Content-Sha256"):
+            self.assertNotIn(name, h)
+        # the page it lands on shows the artifact itself in a same-origin frame, next to the
+        # three controls; its CSP frames only that same origin and no other site frames it
+        st, page, h = self.panel("/e2e-panel/admin")
+        self.assertEqual(st, 200)
+        self.assertIn('class=preview src="/e2e-panel?raw=1" title="Artifact e2e-panel"', page)
+        self.assertIn('href="/e2e-panel?raw=1">Open artifact', page)
+        for field in ("Who can open it", "How long it lasts", "Address"):
+            self.assertIn(field, page)
+        self.assertIn("frame-src 'self'", h["Content-Security-Policy"])
+        self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
+        self.assertEqual(h["X-Frame-Options"], "DENY")
+        # the frame's read (?raw=1) is signed, never sent back to the panel
+        st, _, h = self.nav(uri + "?raw=1", self.ADMIN, view="")
+        self.assertEqual(st, 200)
+        self.assertIn("Authorization", h)
+
+    def test_admin_mode_saves_a_change_like_the_panel_route(self):
+        self._panel_setup()
+        st, _, h = self.nav("/artifacts/u/e2e-panel/index.html", self.ADMIN, view="")
+        self.assertEqual((st, h["Location"]), (302, f"{self.ORIGIN}/e2e-panel/admin"))
+        # what the redirect lands on carries the working forms: change and restore
+        st, _, h = self.change("access", mode="public", emails="")
+        self.assertEqual((st, h["Location"]), (303, "/e2e-panel/admin?saved=access"))
+        self.assertTrue(self.acl()["public"])
+        self.assertIn("it is public", self.panel(h["Location"])[1])
+        st, _, h = self.change("access", mode="private", emails="")
+        self.assertEqual((st, h["Location"]), (303, "/e2e-panel/admin?saved=access"))
+        self.assertEqual((self.acl()["users"], self.acl()["public"]), ([], False))
+        st, _, h = self.change("expiry", expires="days", days="30", days_was="")
+        self.assertEqual((st, h["Location"]), (303, "/e2e-panel/admin?saved=duration"))
+        self.assertIsNotNone(self.acl()["expires"])
+        st, _, h = self.change("expiry", expires="never", days="30", days_was="30")
+        self.assertEqual((st, h["Location"]), (303, "/e2e-panel/admin?saved=duration"))
+        self.assertIsNone(self.acl()["expires"])
+
+    def test_admin_mode_is_only_for_administrators(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            acl = json.loads(OBJECTS["u/e2e-panel/.acl.json"])
+            acl["users"] = ["google:bob@example.org"]
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps(acl).encode()
+        uri = "/artifacts/u/e2e-panel/index.html"
+        # a signed-in non-administrator: today's signed read, no redirect, no panel data
+        st, body, h = self.nav(uri, "g_bob", view="")
+        self.assertEqual(st, 200)
+        self.assertNotIn("Location", h)
+        self.assertIn("Authorization", h)
+        for name in ("/admin", "Who can open it", "csrf"):
+            self.assertNotIn(name, body)
+        # anonymous: today's 401, no redirect and no panel data
+        st, body, h = self.nav(uri, None, view="")
+        self.assertEqual(st, 401)
+        self.assertNotIn("Location", h)
+        self.assertNotIn("/admin", body)
+        # the panel page itself stays closed to them (403 / sign-in redirect as today)
+        for sid, code in (("g_bob", 403), ("alice", 403), (None, 302)):
+            st, page, _ = self.panel("/e2e-panel/admin", sid=sid)
+            self.assertEqual(st, code, sid)
+            for name in ("Who can open it", "?raw=1", "name=csrf"):
+                self.assertNotIn(name, page, (sid, name))
+        # an administrator the artifact refuses (expired) gets the refusal, never the panel
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps({"expires": "2020-01-01"}).encode()
+        self.gate._acl_cache.clear()
+        st, _, h = self.nav(uri, self.ADMIN, view="")
+        self.assertEqual(st, 403)
+        self.assertNotIn("Location", h)
+
+    def test_admin_mode_leaves_every_other_read_as_it_was(self):
+        self._panel_setup()
+        uri = "/artifacts/u/e2e-panel/index.html"
+        for kw in (dict(dest="iframe"), dict(dest="frame"), dict(dest="script", mode="no-cors"),
+                   dict(dest=None, mode=None), dict(method="HEAD"), dict(host="other.example.org")):
+            st, _, h = self.nav(uri, self.ADMIN, view="", **kw)
+            self.assertEqual(st, 200, kw)
+            self.assertNotIn("Location", h, kw)
+            self.assertIn("Authorization", h, kw)
+        for q in ("?raw=1", "?", "?x=1"):
+            st, _, h = self.nav(uri + q, self.ADMIN, view="")
+            self.assertNotEqual(st, 302, q)
+            self.assertNotIn("Location", h, q)
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-panel/sub/page.html"] = b"<p>x</p>"
+            OBJECTS["u/e2e-panel/a/b.css"] = b"x"
+            OBJECTS["u/admin/index.html"] = b"x"
+        for uri2 in ("/artifacts/u/e2e-panel/sub/page.html", "/artifacts/u/e2e-panel/a/b.css",
+                     "/artifacts/u/admin/index.html"):
+            st, _, h = self.nav(uri2, self.ADMIN, view="")
+            self.assertEqual(st, 200, uri2)
+            self.assertNotIn("Location", h, uri2)
+        # with a default view configured the administrator still lands on the panel
+        st, _, h = self.nav(uri, self.ADMIN, view="/_canvas/")
+        self.assertEqual((st, h["Location"]), (302, f"{self.ORIGIN}/e2e-panel/admin"))
+
+    def test_admin_mode_on_a_public_artifact(self):
+        self._panel_setup()
+        with OBJECTS_LOCK:
+            OBJECTS["u/e2e-panel/.acl.json"] = json.dumps({"public": True}).encode()
+        uri = "/artifacts/u/e2e-panel/index.html"
+        before = PROXY_CALLS[0]
+        st, _, h = self.nav(uri, None, view="")
+        self.assertEqual(st, 200)
+        self.assertNotIn("Location", h)
+        self.assertEqual(PROXY_CALLS[0], before)             # anonymous: proxy is not asked
+        st, _, h = self.nav(uri, "g_bob", view="")
+        self.assertEqual(st, 200)
+        self.assertNotIn("Location", h)
+        st, _, h = self.nav(uri, self.ADMIN, view="")
+        self.assertEqual((st, h["Location"]), (302, f"{self.ORIGIN}/e2e-panel/admin"))
+
 
 if __name__ == "__main__":
     unittest.main()

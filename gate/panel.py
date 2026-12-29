@@ -358,6 +358,8 @@ CSS = (
     ".in{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--muted);"
     "border-radius:6px;padding:.5rem .65rem;min-height:44px;max-width:100%}"
     "textarea.in,.in.full{display:block;width:100%}.in.num{width:6.5rem}"
+    ".preview{display:block;width:100%;height:60vh;min-height:20rem;border:1px solid var(--border);"
+    "border-radius:6px;background:#fff}"
     ".in[aria-invalid=true]{border:2px solid var(--danger)}"
     ".err{color:var(--danger);font-size:.95rem;margin:.35rem 0;overflow-wrap:anywhere}"
     ".addr{overflow-wrap:anywhere}button{min-height:44px;margin-top:.75rem}"
@@ -536,7 +538,12 @@ def artifact_page(a, url, csrf, form=None, errors=None, notice=""):
     name = a["name"]
     action = f"/{urllib.parse.quote(name)}/admin"
     opens = a.get("path") or "/" + urllib.parse.quote(name)     # no path: a move not finished
-    out = [f"<p class=bar><a href=\"{e(opens, quote=True)}\">Open artifact</a>"
+    # /NAME is the artifact's index.html, which the gate sends an administrator to this page
+    # from; an HTML artifact is shown here in a sandboxed frame and opened plain with ?raw=1
+    index = "/" not in opens.strip("/")
+    html_entry = index or opens.lower().endswith((".html", ".htm"))
+    view = opens + "?raw=1" if html_entry else opens
+    out = [f"<p class=bar><a href=\"{e(view, quote=True)}\">Open artifact</a>"
            "<a href=\"/admin\">All artifacts</a></p>"]
     if errors:
         field = next(iter(errors))
@@ -555,6 +562,9 @@ def artifact_page(a, url, csrf, form=None, errors=None, notice=""):
                         "duration now to bring it back.</p>"))
     out.append(f"<p class=now><b>{_who(a)}</b> · {_until(a)}<br>{_link(url)}<br>"
                "<span class=muted>Saving one block discards unsaved changes in the others.</span></p>")
+    if html_entry:
+        out.append(f"<div class=box><iframe class=preview src=\"{e(view, quote=True)}\" "
+                   f"title=\"Artifact {e(name, quote=True)}\"></iframe></div>")
 
     def box(title, act, ident, inner, button, extra=""):
         return (f"<form class=box method=POST action=\"{action}\">{_hidden('csrf', csrf)}"
