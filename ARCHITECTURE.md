@@ -26,6 +26,9 @@ single decision `decide()`. No client re-implements the decision.
 - `gate/gate.py`: HTTP handler and authorization decision. `gate/s3client.py`: SigV4 and S3 calls.
 - `gate/panel.py`: share panel (who opens an artifact, how long it lasts, its address), only for
   `GATE_ADMINS`; it gets the S3 client and the ACL rules passed in and does not import the gate.
+  An administrator opening `/<name>` (top-level navigation, `u/<name>/index.html`) is redirected
+  by the gate to `/<name>/admin`, which shows the artifact in a same-origin iframe (`?raw=1`,
+  its sandbox CSP unchanged) next to the controls; every other visitor gets today's read.
 - `gate/lifecycle.py`: second container on 127.0.0.1 with its own S3 user; it only adds `ttl-Nd`
   rules.
 - Stdlib only: no pip install in the gate image.

@@ -274,6 +274,8 @@ of these hold:
    `pub/` goes through the gate) the gate asks the login proxy, only once every other
    condition holds and for at most 2 s; without a session, with a refused one, or while the
    proxy fails or is slow, the page is served plain. The `pub/` redirect is best effort;
+   an administrator (`GATE_ADMINS`) opening `u/<name>/index.html` on `/_gate/auth` is sent to
+   the share panel page `/<name>/admin` instead (admin mode), before this default view decides;
 3. the method is `GET`;
 4. the request is a top-level navigation: exactly one `Sec-Fetch-Dest: document` and exactly
    one `Sec-Fetch-Mode: navigate`;

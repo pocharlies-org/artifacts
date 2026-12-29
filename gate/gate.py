@@ -1103,6 +1103,46 @@ def default_view_location(method, uri, key, headers, prefix=None):
     return loc
 
 
+# Admin mode: an administrator (GATE_ADMINS) who opens an artifact in a browser's top-level
+# navigation is sent to its share panel page /<name>/admin, which shows the artifact itself
+# (in a sandboxed frame) next to its controls (panel.py). It happens after the read was
+# allowed, on the same terms as the default view: GET, no query, top-level navigation on
+# PUBLIC_HOST, the root index.html of a u/ artifact and a name the panel manages. The
+# artifact response and its CSP are never touched, and no other visitor gets a redirect.
+def admin_mode_name(method, uri, key, headers):
+    """The artifact name when this allowed read is an administrator opening the artifact
+    (see admin_mode_location), else None. The caller checks that the visitor is an admin."""
+    if method != "GET":
+        return None
+    target = split_forwarded_uri(uri)
+    if target is None or target[1] is not None:
+        return None
+    path = target[0]
+    if not path.startswith(BUCKET_PATH):
+        return None
+    try:
+        decoded = urllib.parse.unquote(path[len(BUCKET_PATH):], errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if decoded != key or not key.startswith("u/") or not key.endswith("/index.html"):
+        return None
+    name = key[len("u/"):-len("/index.html")]
+    if "/" in name or not panel.NAME_RE.fullmatch(name) or name in panel.RESERVED:
+        return None
+    if not is_top_level_navigation(headers):
+        return None
+    host = (headers.get("X-Forwarded-Host") or headers.get("Host") or "").split(",")[0]
+    if host.strip().lower() != PUBLIC_HOST.lower():
+        return None
+    return name
+
+
+def admin_mode_location(name):
+    """The Location of the share panel page of `name`, absolute like default_view_location
+    (Traefik's forwardAuth resolves a relative one against the gate's own address)."""
+    return f"{PUBLIC_SCHEME}://{PUBLIC_HOST}/{urllib.parse.quote(name, safe='')}/admin"
+
+
 # Health of the default view's plugin (docs/plugins.md §6). Times in seconds.
 DEFAULT_VIEW_HEALTH_TTL = 5.0        # the refresher probes this often
 DEFAULT_VIEW_HEALTH_DEADLINE = 1.0   # total time one probe may take, connect to status line
@@ -1680,6 +1720,9 @@ ACCOUNT_CSS = ".act{display:inline-flex;align-items:center;min-height:44px;color
 # frame-ancestors (not covered by default-src) and X-Frame-Options: no gate page, the
 # "Request access" and "Confirm" forms included, can be framed by another site.
 PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+# The panel's artifact page embeds the artifact itself in a same-origin iframe (?raw=1, served
+# with the unchanged sandbox CSP); everything else stays framed-out.
+PANEL_CSP = PAGE_CSP + "; frame-src 'self'"
 
 # Request bodies, read before any authentication. Only the POST endpoints below take one, and
 # only with a Content-Length of at most POST_BODY_MAX bytes (their forms and JSON are a few
@@ -1791,14 +1834,15 @@ class GateHandler(BaseHTTPRequestHandler):
             parts[1] = parts[1].split("?", 1)[0] + "?<redacted>"
         self.log_message('"%s" %s %s', " ".join(parts), str(code), str(size))
 
-    def _send(self, status, body=b"", ctype="text/html; charset=utf-8", extra=None):
+    def _send(self, status, body=b"", ctype="text/html; charset=utf-8", extra=None,
+              csp=PAGE_CSP):
         if isinstance(body, str):
             body = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", PAGE_CSP)
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("X-Frame-Options", "DENY")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -2139,6 +2183,22 @@ class GateHandler(BaseHTTPRequestHandler):
                                               "<p>S3 request headers are not accepted here.</p>"))
         verdict, key, _acl = self._authz_for(uri)
         if verdict == "allow":
+            # an administrator opening the artifact lands on its share panel page, where the
+            # artifact is shown in a sandboxed frame next to its controls (admin_mode_location)
+            name = admin_mode_name(method, uri, key, self.headers)
+            if name is not None:
+                email = self._email
+                if not email and (self.headers.get("Cookie")
+                                  or self.headers.get("Authorization")):
+                    # a public artifact was allowed before asking any identity: ask the login
+                    # proxy once, only for a visitor that presents a session (best effort)
+                    email, _groups, status = self._authenticate(timeout=SIGNED_IN_TIMEOUT)
+                    if status is not None:
+                        email = ""
+                if email and email in ADMINS:
+                    loc = admin_mode_location(name)
+                    LOG.info("authz user=%s key=%s admin mode -> %s", email, key, loc)
+                    return self._send(302, b"", "text/plain", extra={"Location": loc})
             # the default plugin view (default_view_location): asked only now, after the read was
             # allowed, and only for a signed-in visitor, so every refusal below is the same answer as
             # with no default view; then its plugin's health (default_view_available, the
@@ -2706,7 +2766,7 @@ class GateHandler(BaseHTTPRequestHandler):
             saved = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("saved", [""])[0]
             notice = panel.saved_notice(saved, item, url)
         return self._send(status, self._page(name, panel.artifact_page(item, url, csrf, form, errors, notice),
-                                             css=panel.CSS))
+                                             css=panel.CSS), csp=PANEL_CSP)
 
     # -- routing ---------------------------------------------------------------------
     def do_GET(self):  # noqa: N802

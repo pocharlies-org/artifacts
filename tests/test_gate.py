@@ -2187,6 +2187,75 @@ class DefaultViewTest(unittest.TestCase):
                                  (False, "object missing"))
 
 
+class AdminModeTest(unittest.TestCase):
+    """Admin mode (INFRA-2418): an administrator opening an artifact root (u/<name>/index.html,
+    the read behind /<name>) is redirected to its share panel page /<name>/admin; every other
+    read and every non-administrator keeps today's answer."""
+
+    HOST = "artifacts.example.com"
+    URI = "/artifacts/u/run/index.html"
+    KEY = "u/run/index.html"
+
+    def _load(self, **env):
+        return ReadSigningUserTest._load(self, **env)
+
+    @staticmethod
+    def hdrs(dest="document", mode="navigate", host=HOST, extra=()):
+        m = http.client.HTTPMessage()
+        for name, value in (("Sec-Fetch-Dest", dest), ("Sec-Fetch-Mode", mode),
+                            ("X-Forwarded-Host", host)):
+            if value is not None:
+                m[name] = value
+        for name, value in extra:
+            m[name] = value
+        return m
+
+    def name(self, method="GET", uri=URI, key=KEY, headers=None, **hdr_kw):
+        return gate.admin_mode_name(method, uri, key,
+                                    self.hdrs(**hdr_kw) if headers is None else headers)
+
+    def test_admins_are_canonical_google_identities(self):
+        mod = self._load(GATE_ADMINS="Me@Example.org,other@example.org")
+        self.assertEqual(mod.ADMINS, frozenset({"google:me@example.org",
+                                                "google:other@example.org"}))
+        self.assertEqual(self._load(GATE_ADMINS="").ADMINS, frozenset())
+
+    def test_artifact_root_of_an_administrator_lands_on_its_panel(self):
+        self.assertEqual(self.name(), "run")
+        self.assertEqual(gate.admin_mode_location("run"),
+                         "https://artifacts.example.com/run/admin")
+        mod = self._load(PUBLIC_HOST="artifacts.example.com:8443", GATE_PUBLIC_SCHEME="http")
+        self.assertEqual(mod.admin_mode_location("a-b"), "http://artifacts.example.com:8443/a-b/admin")
+
+    def test_only_a_top_level_get_of_the_artifact_root_without_query(self):
+        for kw in (dict(method="HEAD"), dict(method="POST"),
+                   dict(dest="iframe"), dict(dest="frame"), dict(dest="embed", mode="no-cors"),
+                   dict(dest="script", mode="no-cors"), dict(dest=None, mode=None),
+                   dict(dest="document", mode=None), dict(dest=None, mode="navigate"),
+                   dict(host="other.example.org"), dict(host=None),
+                   dict(extra=(("Sec-Fetch-Dest", "document"),))):      # repeated header
+            self.assertIsNone(self.name(**kw), kw)
+        for uri in (self.URI + "?raw=1", self.URI + "?", self.URI + "?x=1"):
+            self.assertIsNone(self.name(uri=uri), uri)
+        for key, uri in (("u/run/page.html", "/artifacts/u/run/page.html"),
+                         ("u/run/data.json", "/artifacts/u/run/data.json"),
+                         ("u/run/a/b/index.html", "/artifacts/u/run/a/b/index.html"),
+                         ("g/team/run/index.html", "/artifacts/g/team/run/index.html"),
+                         ("pub/run/index.html", "/artifacts/pub/run/index.html"),
+                         ("u/Run/index.html", "/artifacts/u/Run/index.html"),
+                         ("u/a_b/index.html", "/artifacts/u/a_b/index.html"),
+                         ("u/admin/index.html", "/artifacts/u/admin/index.html"),
+                         ("u/dex/index.html", "/artifacts/u/dex/index.html"),
+                         ("u/artifacts/index.html", "/artifacts/u/artifacts/index.html"),
+                         ("u/oauth2-artifacts/index.html",
+                          "/artifacts/u/oauth2-artifacts/index.html")):
+            self.assertIsNone(self.name(uri=uri, key=key), key)
+        # the path the gate decides and the key must be the same key
+        self.assertIsNone(self.name(uri="/artifacts/u/run/../other/index.html"))
+        self.assertIsNone(self.name(uri="/artifacts/u/run/page.html", key="u/run/index.html"))
+        self.assertEqual(self.name(uri="/artifacts/u/%72un/index.html"), "run")
+
+
 class _StubPlugin:
     """A local stand-in for the default view's plugin Service: answers GET <path> the way `mode`
     says and records every request it gets (method, path, headers)."""
