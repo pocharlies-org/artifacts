@@ -120,7 +120,7 @@ public surface must not share a port):
 
     GATE_PORT      (default 8080) public listener: the request-access surface
                    (/_gate/request|approve|deny), the share panel (/admin, /<name>/admin, only with
-                   GATE_ADMINS) and /_gate/healthz; 405 on other writes. It NEVER serves
+                   GATE_ADMINS), admin index reads and /_gate/healthz; 405 on other writes. It NEVER serves
                    /_gate/auth: a server without an explicit gate_mode is treated as public, so the
                    decision endpoint is fail-closed here even if a route misdirects public traffic.
     GATE_AUTH_PORT (default 8081) decision listener: /_gate/auth (traefik's forwardAuth target,
@@ -1103,15 +1103,9 @@ def default_view_location(method, uri, key, headers, prefix=None):
     return loc
 
 
-# Admin mode: an administrator (GATE_ADMINS) who opens an artifact in a browser's top-level
-# navigation is sent to its share panel page /<name>/admin, which shows the artifact itself
-# (in a sandboxed frame) next to its controls (panel.py). It happens after the read was
-# allowed, on the same terms as the default view: GET, no query, top-level navigation on
-# PUBLIC_HOST, the root index.html of a u/ artifact and a name the panel manages. The
-# artifact response and its CSP are never touched, and no other visitor gets a redirect.
 def admin_mode_name(method, uri, key, headers):
-    """The artifact name when this allowed read is an administrator opening the artifact
-    (see admin_mode_location), else None. The caller checks that the visitor is an admin."""
+    """Only top-level visits to an artifact index; never embeds, files or ?raw=1.
+    The caller checks both the read decision and the administrator's session."""
     if method != "GET":
         return None
     target = split_forwarded_uri(uri)
@@ -1135,12 +1129,6 @@ def admin_mode_name(method, uri, key, headers):
     if host.strip().lower() != PUBLIC_HOST.lower():
         return None
     return name
-
-
-def admin_mode_location(name):
-    """The Location of the share panel page of `name`, absolute like default_view_location
-    (Traefik's forwardAuth resolves a relative one against the gate's own address)."""
-    return f"{PUBLIC_SCHEME}://{PUBLIC_HOST}/{urllib.parse.quote(name, safe='')}/admin"
 
 
 # Health of the default view's plugin (docs/plugins.md §6). Times in seconds.
@@ -1720,9 +1708,7 @@ ACCOUNT_CSS = ".act{display:inline-flex;align-items:center;min-height:44px;color
 # frame-ancestors (not covered by default-src) and X-Frame-Options: no gate page, the
 # "Request access" and "Confirm" forms included, can be framed by another site.
 PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
-# The panel's artifact page embeds the artifact itself in a same-origin iframe (?raw=1, served
-# with the unchanged sandbox CSP); everything else stays framed-out.
-PANEL_CSP = PAGE_CSP + "; frame-src 'self'"
+ARTIFACT_CSP = "sandbox allow-scripts allow-downloads"
 
 # Request bodies, read before any authentication. Only the POST endpoints below take one, and
 # only with a Content-Length of at most POST_BODY_MAX bytes (their forms and JSON are a few
@@ -1834,15 +1820,14 @@ class GateHandler(BaseHTTPRequestHandler):
             parts[1] = parts[1].split("?", 1)[0] + "?<redacted>"
         self.log_message('"%s" %s %s', " ".join(parts), str(code), str(size))
 
-    def _send(self, status, body=b"", ctype="text/html; charset=utf-8", extra=None,
-              csp=PAGE_CSP):
+    def _send(self, status, body=b"", ctype="text/html; charset=utf-8", extra=None):
         if isinstance(body, str):
             body = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", csp)
+        self.send_header("Content-Security-Policy", PAGE_CSP)
         self.send_header("X-Frame-Options", "DENY")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -2183,28 +2168,15 @@ class GateHandler(BaseHTTPRequestHandler):
                                               "<p>S3 request headers are not accepted here.</p>"))
         verdict, key, _acl = self._authz_for(uri)
         if verdict == "allow":
-            # an administrator opening the artifact lands on its share panel page, where the
-            # artifact is shown in a sandboxed frame next to its controls (admin_mode_location)
-            name = admin_mode_name(method, uri, key, self.headers)
-            if name is not None:
-                email = self._email
-                if not email and (self.headers.get("Cookie")
-                                  or self.headers.get("Authorization")):
-                    # a public artifact was allowed before asking any identity: ask the login
-                    # proxy once, only for a visitor that presents a session (best effort)
-                    email, _groups, status = self._authenticate(timeout=SIGNED_IN_TIMEOUT)
-                    if status is not None:
-                        email = ""
-                if email and email in ADMINS:
-                    loc = admin_mode_location(name)
-                    LOG.info("authz user=%s key=%s admin mode -> %s", email, key, loc)
-                    return self._send(302, b"", "text/plain", extra={"Location": loc})
+            # Traefik discards a successful forwardAuth body. Select the HTML backend
+            # *after* authorization; the backend checks the session again, not this hint.
+            admin = ADMINS and admin_mode_name(method, uri, key, self.headers) and self._is_admin()
             # the default plugin view (default_view_location): asked only now, after the read was
             # allowed, and only for a signed-in visitor, so every refusal below is the same answer as
             # with no default view; then its plugin's health (default_view_available, the
             # refresher's last result), and while it is down or unknown the read is served
             # plain. The redirect carries no signature.
-            loc = default_view_location(method, uri, key, self.headers)
+            loc = None if admin else default_view_location(method, uri, key, self.headers)
             if loc is not None and self._email and default_view_available():
                 LOG.info("authz user=%s key=%s default view -> %s", self._email, key, loc)
                 return self._send(302, b"", "text/plain", extra={"Location": loc})
@@ -2216,6 +2188,8 @@ class GateHandler(BaseHTTPRequestHandler):
             if sig is None:
                 LOG.warning("forwardAuth: query not on the allow-list refused: %s", uri)
                 return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))
+            if admin:
+                sig["X-Artifact-View"] = "admin"
             return self._send(200, b"ok", "text/plain", extra=sig)
         if verdict == "unauth_401":
             short = short_path(key) if SHORT_URLS else None
@@ -2689,6 +2663,62 @@ class GateHandler(BaseHTTPRequestHandler):
             LOG.error("request %s decided, owner's open requests not updated: %s", rec["id"], e)
 
     # -- share panel -----------------------------------------------------------------
+    def _is_admin(self):
+        if self._email:
+            return self._email in ADMINS
+        # Public reads were allowed without asking for an identity.
+        if not (self.headers.get("Cookie") or self.headers.get("Authorization")):
+            return False
+        email, _, status = self._authenticate(timeout=SIGNED_IN_TIMEOUT)
+        return status is None and email in ADMINS
+
+    def _admin_index(self, name):
+        # Public listener: never trust a routing header, even on an already allowed read.
+        verdict, key, acl = self._authz_for(self.path)
+        if verdict != "allow" or not self._is_admin():
+            return self._send(403, b"Access required", "text/plain")
+        try:
+            obj = MINIO.open_object(key)
+        except urllib.error.HTTPError as err:
+            err.close()
+            return self._send(404 if err.code == 404 else 502, b"Object unavailable", "text/plain")
+        except (OSError, http.client.HTTPException):
+            return self._send(502, b"Object unavailable", "text/plain")
+        with obj:
+            ctype = obj.headers.get("Content-Type", "application/octet-stream")
+            suffix = b""
+            if (ctype.partition(";")[0].strip().lower() == "text/html"
+                    and not obj.headers.get("Content-Encoding")
+                    and obj.headers.get_content_disposition() != "attachment"):
+                url = f"{PUBLIC_SCHEME}://{PUBLIC_HOST}/{name}/admin"
+                suffix = panel.admin_link(url, PANEL.describe(acl))
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Security-Policy", ARTIFACT_CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            for field in ("Content-Encoding", "Content-Disposition"):
+                if obj.headers.get(field):
+                    self.send_header(field, obj.headers[field])
+            length = obj.headers.get("Content-Length", "")
+            if length.isdigit():
+                self.send_header("Content-Length", str(int(length) + len(suffix)))
+            else:
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            self.end_headers()
+            # Keep memory bounded and never rewrite the author's scripts, tags or doctype.
+            try:
+                while chunk := obj.read(65536):
+                    self.wfile.write(chunk)
+                if obj.length:
+                    self.close_connection = True  # truncated upstream response
+                    return
+                self.wfile.write(suffix)
+            except (OSError, http.client.HTTPException):
+                self.close_connection = True
+
     def _handle_panel(self, method, name):
         """/admin (name None) and /<name>/admin, for GATE_ADMINS only. Every change is a POST
         from this very origin with a CSRF token of this session."""
@@ -2766,7 +2796,7 @@ class GateHandler(BaseHTTPRequestHandler):
             saved = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("saved", [""])[0]
             notice = panel.saved_notice(saved, item, url)
         return self._send(status, self._page(name, panel.artifact_page(item, url, csrf, form, errors, notice),
-                                             css=panel.CSS), csp=PANEL_CSP)
+                                             css=panel.CSS))
 
     # -- routing ---------------------------------------------------------------------
     def do_GET(self):  # noqa: N802
@@ -2853,8 +2883,10 @@ class GateHandler(BaseHTTPRequestHandler):
         if path == "/_gate/deny":
             return self._handle_action("deny", method == "POST")
         if path.startswith(BUCKET_PATH):
-            # Traefik only routes non-GET/HEAD here; GET/HEAD never reach the gate except via
-            # /_gate/auth. Anything else is a write: refuse it.
+            if ADMINS and method == "GET":
+                name = admin_mode_name(method, self.path, key_from_path(path), self.headers)
+                if name:
+                    return self._admin_index(name)
             return self._send(405, self._page("Method not allowed",
                                               "<p>Only GET and HEAD are served on this host.</p>"))
         return self._send(404, self._page("Not found", "<p>Nothing here.</p>"))

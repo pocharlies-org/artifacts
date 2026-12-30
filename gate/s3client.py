@@ -74,10 +74,7 @@ class MinioClient:
         u = self.endpoint + "/".join(_q(seg, True) for seg in path.split("/"))
         return u + (("?" + query) if query else "")
 
-    def _call(self, method, key, body=None, ctype=None, query="", headers=None):
-        """(status, body, response headers) of one signed request. `headers` are sent AND
-        signed (If-Match, x-amz-tagging): the store refuses a signed request whose signed
-        headers were changed. Response header names come back lower-case."""
+    def _request(self, method, key, body=None, ctype=None, query="", headers=None):
         path = f"/{self.bucket}/{key}" if key else f"/{self.bucket}"
         # keep_blank_values: a bare subresource (`?tagging`) must be signed as `tagging=`;
         # dropping it made every GetObjectTagging a 403 (SignatureDoesNotMatch) on real MinIO,
@@ -88,7 +85,17 @@ class MinioClient:
             extra["content-type"] = ctype
         signed = sigv4_headers(method, self.host, path, qp, extra or None,
                                body or b"", self.ak, self.sk, region=self.region)
-        req = urllib.request.Request(self._url(key, query), data=body, method=method, headers=signed)
+        return urllib.request.Request(self._url(key, query), data=body, method=method, headers=signed)
+
+    def open_object(self, key):
+        """Streaming GET. The caller closes the response and handles upstream errors."""
+        return urllib.request.urlopen(self._request("GET", key), timeout=10)
+
+    def _call(self, method, key, body=None, ctype=None, query="", headers=None):
+        """(status, body, response headers) of one signed request. `headers` are sent AND
+        signed (If-Match, x-amz-tagging): the store refuses a signed request whose signed
+        headers were changed. Response header names come back lower-case."""
+        req = self._request(method, key, body, ctype, query, headers)
         try:
             try:
                 with urllib.request.urlopen(req, timeout=10) as r:
