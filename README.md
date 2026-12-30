@@ -441,12 +441,15 @@ older ones listed in `lan/index.json`) and `/<name>/admin`: who opens an artifac
 administrator, a list of Google emails, or anyone), how long it lasts, and its address. Server
 pages without JavaScript; every change is a POST from the panel's own origin with a CSRF token,
 and ACL writes are conditional. A change of access takes up to 30 seconds to be seen.
-An administrator who opens `/<name>` in a browser lands on `/<name>/admin` (admin mode): the
-page shows the artifact itself in a same-origin iframe (`?raw=1`, same sandbox CSP) above the
-controls. Other visitors and every refusal get the same read as before; `/<name>?raw=1` shows
-an administrator the plain artifact.
+An administrator opening `/<name>` sees the HTML artifact itself, with a floating status and
+Manage link to `/<name>/admin`. The artifact keeps its sandbox CSP. `/<name>?raw=1` opts out.
 
-- The routes of the host must send `/admin` and `/<name>/admin` to the gate (8080), POST included.
+- Route `/admin` and `/<name>/admin` to the gate (8080), POST included. For short URLs, rewrite
+  `/<name>` to `/<bucket>/u/<name>/index.html` before forwardAuth. Include `X-Artifact-View` in
+  `authResponseHeaders`. After forwardAuth, route `X-Artifact-View: admin` to the gate (8080)
+  with the rewritten path, original host, browser fetch metadata and cookie. It authenticates
+  the read again. Keep the usual credential stripping and object backend for all other reads.
+  A forwardAuth-only proxy cannot add the link: it discards successful auth response bodies.
 - The gate's S3 user also needs to list `u/`, copy, delete and untag objects under it, and to
   read `lan/index.json` for the older list (read only).
 - A number of days needs `gate.lifecycle.enabled=true` (`GATE_LIFECYCLE_URL`): a second container

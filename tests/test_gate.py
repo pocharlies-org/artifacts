@@ -2188,9 +2188,7 @@ class DefaultViewTest(unittest.TestCase):
 
 
 class AdminModeTest(unittest.TestCase):
-    """Admin mode (INFRA-2418): an administrator opening an artifact root (u/<name>/index.html,
-    the read behind /<name>) is redirected to its share panel page /<name>/admin; every other
-    read and every non-administrator keeps today's answer."""
+    """Only a top-level artifact read is eligible for the admin link."""
 
     HOST = "artifacts.example.com"
     URI = "/artifacts/u/run/index.html"
@@ -2220,12 +2218,15 @@ class AdminModeTest(unittest.TestCase):
                                                 "google:other@example.org"}))
         self.assertEqual(self._load(GATE_ADMINS="").ADMINS, frozenset())
 
-    def test_artifact_root_of_an_administrator_lands_on_its_panel(self):
+    def test_admin_link_only_contains_state_and_a_link_to_the_panel(self):
         self.assertEqual(self.name(), "run")
-        self.assertEqual(gate.admin_mode_location("run"),
-                         "https://artifacts.example.com/run/admin")
-        mod = self._load(PUBLIC_HOST="artifacts.example.com:8443", GATE_PUBLIC_SCHEME="http")
-        self.assertEqual(mod.admin_mode_location("a-b"), "http://artifacts.example.com:8443/a-b/admin")
+        acl = {"users": ["google:one@example.org"], "expires": "2099-01-01"}
+        link = gate.panel.admin_link("https://artifacts.example.com/run/admin", gate.PANEL.describe(acl))
+        self.assertIn(b'Shared with 1 person', link)
+        self.assertIn(b'expires on 1 January 2099', link)
+        self.assertIn(b'href="https://artifacts.example.com/run/admin" target="_self"', link)
+        for private in (b"example.org", b"csrf", b"<form", b"<script", b"<iframe"):
+            self.assertNotIn(private, link)
 
     def test_only_a_top_level_get_of_the_artifact_root_without_query(self):
         for kw in (dict(method="HEAD"), dict(method="POST"),
